@@ -1,0 +1,147 @@
+# Defilade Mod Manager — Design
+
+Date: 2026-12-27
+Status: approved by user (Blood language, window UI, download+install first, per-player API key)
+
+## Intent
+
+A desktop mod manager for Defilade that talks directly to the Nexus Mods API
+(v3, `https://api.nexusmods.com/v3`), so a player can search Defilade mods,
+download them, and install them into the right place — no manual folder
+juggling. Each player uses their own Nexus personal API key; the key never
+leaves the player's own machine.
+
+## Why this is needed
+
+- Defilade has no official mod manager. Installation is manual: drop a
+  folder into `mods/` next to `Defilade.exe` (Steam install:
+  `C:\Program Files (x86)\Steam\steamapps\common\Defilade\`).
+- Most mods require **DefiladeSE** (Nexus mod #3) first; it replaces
+  `libsentry.windows.release.x86_64.dll` and provides the F9 in-game menu.
+- Nexus Mods has ~160–200 Defilade mods (game domain `defilade`, game id 11349).
+
+## Goals (v1)
+
+- Window app (Blood `ui` + `ui.app`), single window.
+- Search Defilade mods on Nexus (`POST /mods/search`, `games: ["defilade"]`).
+- List the files of a mod, pick one, download it via the API
+  (`GET /games/defilade/mod-file-versions/{game_scoped_id}/download-link`),
+  and install it into `<game>\mods\<mod folder>`.
+- Import a `.zip`/`.pck` already downloaded by hand (Nexus free-user
+  download-key fallback), installing it the same way.
+- List installed mods (from `<game>\mods\` + the manager's local registry),
+  uninstall them, and launch Defilade.
+- Per-player Nexus API key, entered in the UI and stored only in a local
+  config file under the manager's data folder. No shared key.
+
+## Non-goals (v1)
+
+- No update checking, no enable/disable profiles, no dependency resolution,
+  no collections, no Steam Workshop, no multi-game support, no endorsements.
+- No bypass of Nexus's download-key requirement: when Nexus answers 403
+  (free account without a website-generated download key), the UI says so,
+  offers to open the mod page in the browser, and lets the player import the
+  file they download there.
+
+## Constraints (verified, 2026-12-27)
+
+- Language: **Blood 0.0.25** (anomalyco/blood), installed under
+  `%LOCALAPPDATA%\Programs\Blood\0.0.25`. Pre-alpha; Windows is experimental.
+  Proved end-to-end on this machine: `http.Client.Host` fetched
+  `GET /games/defilade/trending-mods` and printed 5 mods; `zip.Archive`
+  round-trips a `.zip`; a minimal `ui.app` window builds and runs.
+- Toolchain present: Clang 23.1.4 + `lld-link`, VS Build Tools 2022
+  (MSVC 14.44). `blood build` needs no extra setup.
+- Nexus API is `Experimental` (per OpenAPI) and TLS in `pkg/http`/`pkg/tls`
+  is unaudited — acceptable for a personal tool, disclosed in the README.
+- API auth: header `apikey: <key>`. Search works without a key; download-link
+  issuance needs a key and, for free accounts, a `key`+`expires` pair the
+  website generates — hence the import fallback above.
+- Mod archives are ZIPs (`.zip`) or bare `.pck` files. ZIP extraction uses
+  `pkg/zip` (`Archive.from_bytes`, `entries()`, `bytes_at()`); ZIP64,
+  data descriptors, CRC checks are handled by the library. Extraction must
+  refuse path traversal (`../`, absolute paths, drive letters) before writing.
+- `.pck` files are not archives: they are copied as-is into `mods/`.
+- Mods with a single top folder (e.g. `MyMod/mod.json`) keep that folder;
+  archives with a flat `mod.json`/`main.gd` at the root are placed under a
+  folder named after the mod. If the archive contains `mod.json`, its parent
+  folder becomes the install folder (defensive: the game reads `mods/<folder>/`).
+
+## Approaches considered
+
+1. **Blood `ui` + `ui.app`, `pkg/http` + `pkg/zip` (chosen).** Native window,
+   real HTTPS, verified ZIP handling. Cost: pre-alpha language, effects/caps
+   ceremony, `provide` wiring. Proven feasible by the probes above.
+2. **Python + Tkinter.** Fastest to write, but Python is not guaranteed on
+   other players' machines and the user explicitly asked for Blood.
+3. **Reuse Vortex / the existing "Defilade Mod Management" mod (#208).**
+   Vortex is generic and heavy; #208 is an in-game mod, not a download
+   manager. Neither satisfies "download and manage from Nexus via the API".
+
+## Architecture
+
+Single Blood package `defilade-mod-manager`, one entry `manager.main`.
+
+```
+src/
+  main.blood          entry: provide { std.sys.Host, http.Client.Host, ui.WindowHost }
+                      then ui.app.run; state + draw + on handlers
+  nexus.blood         Nexus API client (search, mod files, download link)
+  nexus_types.blood   @derive(std.Json) response types (search, files, versions, links)
+  install.blood       ZIP/.pck extraction + safe path checks + backup of game files
+  store.blood         local config + installed-mod registry (JSON in data dir)
+  paths.blood         game-folder discovery (Steam library scan + manual override)
+  ui_state.blood      (folded into main.blood if small)
+```
+
+Design notes:
+
+- HTTP calls happen in the `on` handler (message-driven UI). `http.Client`
+  is `shareable`, so calls from the UI loop are fine; the handler sets a
+  "busy" flag and the result arrives as a follow-up message via
+  `ui.Cmds.after` / a second `provide` scope — if that proves awkward, do the
+  work synchronously in the handler (simpler, blocks the window briefly).
+  Decision made during implementation, recorded in the plan.
+- `Msg` enum: `Search(text)`, `SearchDone(results)`, `SelectMod(id)`,
+  `FilesLoaded(files)`, `Download(file_version_id)`, `DownloadDone(path)`,
+  `Import(path)`, `Uninstall(id)`, `SetApiKey`, `SetGamePath`, `OpenModPage`,
+  `LaunchGame`, `Refresh`.
+- State holds: `api_key: str`, `game_root: str`, `query: str`,
+  `results: Vec<SearchResult>`, `selected: Option<ModDetail>`,
+  `files: Vec<ModFileVersion>`, `installed: Vec<InstalledMod>`,
+  `status: str`, `busy: bool`.
+- The API key is read/written only through `store.blood`; never logged.
+- Download: request signed links, take `links[0].url`, stream the body to a
+  temp file in the data dir (`std.sys.Fs.open` + `write_all`, chunks via
+  `Client.open`/`read_body`/`close_body` or buffered `Client.execute` with a
+  generous `max_response_bytes` — decide by size; default buffered is fine
+  for mod archives up to a few hundred MB), then `install.blood` extracts.
+- Install backs up any game-root file it overwrites (only relevant for
+  DefiladeSE's DLL) into `<game>\mods-backup\` before replacing it.
+- Uninstall removes `<game>\mods\<folder>` and drops the registry entry.
+  It refuses to remove `DefiladeSE` while other mods are installed? No —
+  keep it simple: uninstall removes exactly the recorded folder; a warning
+  line in the UI is enough.
+- Game folder discovery: scan `steamapps\common\Defilade` under each Steam
+  library found from `steamapps\libraryfolders.vdf` (fallback: default
+  `C:\Program Files (x86)\Steam\steamapps\common\Defilade`); allow manual
+  entry in the UI. Validate by checking `Defilade.exe` exists.
+
+## Testing
+
+- Unit tests (`*_tests.blood`) with `http.Client.Stub` for search parsing,
+  download-link selection, and install path-safety (traversal rejection,
+  `.pck` copy, top-folder detection).
+- Live smoke: `blood run` with a real key configured by the user, download
+  DefiladeSE, confirm `mods\DefiladeSE` appears and the game launches.
+- Finish gate: `blood check`, `blood lint`, `blood test`, `blood build`.
+
+## Risks
+
+- Blood 0.0.25 is pre-alpha; the UI/network APIs may change between releases.
+  Pin `toolchain` in `workspace.blood`/`package.blood` if needed.
+- Nexus v3 endpoints are experimental; `download-link` behaviour for free
+  accounts (403 without website key) is the main unknown — the import
+  fallback covers it.
+- `pkg/http` TLS is unaudited (per the package README). The manager only
+  talks to `api.nexusmods.com` and Nexus CDN URLs; disclose in README.
