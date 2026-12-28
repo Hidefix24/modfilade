@@ -3,6 +3,7 @@
 mod app;
 mod hero;
 mod images;
+mod setup;
 mod theme;
 mod views;
 mod widgets;
@@ -11,7 +12,9 @@ use app::App;
 use eframe::egui_wgpu::{wgpu::Backends, WgpuSetup};
 
 fn main() -> eframe::Result {
+    let first_launch = !std::path::Path::new(&dm_core::store::config_path()).exists();
     let mut config = dm_core::store::load_config();
+    config.setup_pending |= first_launch;
     if config.game_root.is_empty() {
         if let Some(root) = dm_core::paths::discover_game_roots().into_iter().next() {
             config.game_root = root;

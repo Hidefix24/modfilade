@@ -5,3 +5,4 @@ rust/target/
 rust/Cargo.lock
 rust/dm-app_pid.txt
 rust/dm-app_run.log
+rust/dist/

@@ -31,8 +31,9 @@ pub enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sort {
-    Popular,
-    New,
+    Downloads,
+    Likes,
+    Size,
     Updated,
 }
 
@@ -107,6 +108,8 @@ pub struct App {
     pub files: Load<Vec<CatalogFile>>,
     pub status: (Tone, String),
     pub busy: bool,
+    /// Install DefiladeSE as soon as its file list arrives.
+    pub installing_se: bool,
     pub confirm: Option<Confirm>,
     pub scroll: f32,
     pub reset_scroll: bool,
@@ -127,7 +130,7 @@ impl App {
             tab: Tab::Catalogue,
             query: String::new(),
             category: None,
-            sort: Sort::Popular,
+            sort: Sort::Downloads,
             catalog: Load::Waiting,
             shown: Vec::new(),
             installed: Vec::new(),
@@ -136,6 +139,7 @@ impl App {
             files: Load::Waiting,
             status: (Tone::Idle, "Ready".into()),
             busy: false,
+            installing_se: false,
             confirm: None,
             scroll: 0.0,
             reset_scroll: false,
@@ -237,8 +241,9 @@ impl App {
             })
             .collect();
         match self.sort {
-            Sort::Popular => shown.sort_by_key(|&i| std::cmp::Reverse(mods[i].downloads)),
-            Sort::New => shown.sort_by(|&a, &b| mods[b].created_at.cmp(&mods[a].created_at)),
+            Sort::Downloads => shown.sort_by_key(|&i| std::cmp::Reverse(mods[i].downloads)),
+            Sort::Likes => shown.sort_by_key(|&i| std::cmp::Reverse(mods[i].endorsements)),
+            Sort::Size => shown.sort_by_key(|&i| std::cmp::Reverse(mods[i].bytes())),
             Sort::Updated => shown.sort_by(|&a, &b| mods[b].updated_at.cmp(&mods[a].updated_at)),
         }
         self.shown = shown;
@@ -257,6 +262,42 @@ impl App {
         self.sheet = mod_id;
         self.files = Load::Waiting;
         self.spawn(move || Event::Files(mod_id, catalog::files(mod_id)));
+    }
+
+    pub fn install_defilade_se(&mut self) {
+        self.installing_se = true;
+        self.sheet = DEFILADE_SE_ID;
+        self.files = Load::Waiting;
+        self.say(Tone::Working, "Looking for DefiladeSE on Nexus");
+        self.spawn(|| Event::Files(DEFILADE_SE_ID, catalog::files(DEFILADE_SE_ID)));
+    }
+
+    fn se_files_arrived(&mut self) {
+        self.installing_se = false;
+        let file = match &self.files {
+            Load::Ready(files) => files.first().cloned(),
+            Load::Failed(why) => {
+                let why = why.clone();
+                return self.say(Tone::Bad, why);
+            }
+            Load::Waiting => None,
+        };
+        let Some(file) = file else {
+            return self.say(Tone::Bad, "Nexus lists no file for DefiladeSE. Try again later.");
+        };
+        self.request_install(Target {
+            mod_id: DEFILADE_SE_ID,
+            mod_name: "DefiladeSE".into(),
+            file_id: file.file_id,
+            version: file.version.unwrap_or_default(),
+            path: None,
+        });
+    }
+
+    pub fn finish_setup(&mut self) {
+        self.config.setup_pending = false;
+        self.go(Tab::Catalogue);
+        self.save_config();
     }
 
     pub fn launch(&mut self) {
@@ -398,6 +439,9 @@ impl App {
                     Ok(files) => Load::Ready(files),
                     Err(err) => Load::Failed(describe_nexus(&err)),
                 };
+                if self.installing_se {
+                    self.se_files_arrived();
+                }
             }
             Event::Files(..) => {}
             Event::UseBrowser(target) => {
@@ -439,6 +483,7 @@ impl App {
             let mut target = watch.target.clone();
             target.path = Some(watch.dir.join(file.name));
             self.watch = None;
+            self.come_forward();
             self.start_install(target);
         } else if watch.attempts >= WATCH_LIMIT {
             self.watch = None;
@@ -447,6 +492,14 @@ impl App {
                 "No download arrived. Click Install again, or install the file from the Installed tab.",
             );
         }
+    }
+
+    /// Bring the window back over the browser: the download was picked up.
+    fn come_forward(&self) {
+        if self.ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     pub fn uninstall(&mut self, folder: &str, name: &str) {
@@ -602,6 +655,64 @@ mod tests {
         app.uninstall("The_Undead", "The Undead");
         assert!(app.installed.is_empty());
         assert!(!game.join("mods/The_Undead").exists());
+    }
+
+    #[test]
+    fn setup_installs_defilade_se_from_its_file_list() {
+        let (game, downloads) = (temp("setup-game"), temp("setup-downloads"));
+        std::fs::write(game.join("Defilade.exe"), b"").unwrap();
+        let config = Config {
+            game_root: game.to_string_lossy().into_owned(),
+            watch_folder: downloads.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(config, &egui::Context::default());
+        app.sheet = DEFILADE_SE_ID;
+
+        app.installing_se = true;
+        app.handle(Event::Files(DEFILADE_SE_ID, Ok(Vec::new())));
+        assert!(app.status.0 == Tone::Bad && !app.installing_se && app.idle());
+
+        app.installing_se = true;
+        let file = serde_json::from_value(serde_json::json!({"fileId": 7, "name": "SE"})).unwrap();
+        app.handle(Event::Files(DEFILADE_SE_ID, Ok(vec![file])));
+        // No key: it must end up waiting for the browser download.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.watching() {
+            app.tick();
+            assert!(Instant::now() < deadline, "{}", app.status.1);
+        }
+        let target = &app.watch.as_ref().unwrap().target;
+        assert_eq!((target.mod_id, target.file_id), (DEFILADE_SE_ID, 7));
+    }
+
+    #[test]
+    fn each_sort_puts_the_right_mod_first() {
+        let make = |id: u64, downloads: u64, likes: u64, updated: &str| {
+            serde_json::from_value::<CatalogMod>(serde_json::json!({
+                "modId": id, "name": "m", "downloads": downloads, "endorsements": likes,
+                "fileSize": 100 - downloads,
+                "updatedAt": updated
+            }))
+            .unwrap()
+        };
+        let mut app = App::new(Config::default(), &egui::Context::default());
+        app.catalog = Load::Ready(vec![
+            make(1, 90, 1, "2026-01-02"),
+            make(2, 10, 8, "2026-01-03"),
+            make(3, 20, 2, "2026-01-04"),
+            make(4, 30, 3, "2026-01-09"),
+        ]);
+        for (sort, best) in [
+            (Sort::Downloads, 0),
+            (Sort::Likes, 1),
+            (Sort::Size, 1),
+            (Sort::Updated, 3),
+        ] {
+            app.sort = sort;
+            app.refilter();
+            assert_eq!(app.shown[0], best);
+        }
     }
 
     #[test]

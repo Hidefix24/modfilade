@@ -39,6 +39,7 @@ Confirmed for v1:
 - Install two shapes: standard mods into `<game>/mods/<folder>`; game-root archives (DefiladeSE) extracted directly under `<game>`, with the original DLL backed up to `libsentry_orig.dll` only if it does not already exist, and never overwritten by the proxy.
 - Uninstall restores exactly what was recorded, including the DLL restore for DefiladeSE (or a pointer to Steam's file-integrity check when no backup exists).
 - Install a `.zip`/`.pck` already on the PC.
+- First launch: one setup page checks the game folder, DefiladeSE, the downloads folder and the optional key.
 - List installed mods, launch Defilade, detect the game folder from Steam libraries or manual entry.
 
 Explicitly out of scope for v1 (undecided, not denied): update checking, enable/disable profiles, dependency resolution, collections, multi-game support, endorsements. No bypass of Nexus's download-key requirement.
@@ -52,7 +53,7 @@ Explicitly out of scope for v1 (undecided, not denied): update checking, enable/
 
 ## Evidence on Hand
 
-- Automated tests (`cargo test --workspace`, 34 passing on 2026-12-28) cover archive safety, DLL backup, catalogue decoding, and a simulated browser download that is detected, installed and uninstalled.
+- Automated tests (`cargo test --workspace`, 36 passing on 2026-12-28) cover archive safety, DLL backup, catalogue decoding, and a simulated browser download that is detected, installed and uninstalled.
 - Live checks on 2026-12-28: 293 mods loaded with pictures; the 403 rule above.
 - Not verified yet: a real mod installed from Nexus with the Rust version, then seen working in the game.
 - `docs/superpowers/specs/` holds the original technical designs. Their visual direction is superseded by this file.

@@ -90,20 +90,34 @@ pub fn top_segment(entry: &str) -> &str {
     }
 }
 
+/// Path inside a leading `mods/` folder: authors zip `mods/<mod>/` so that
+/// players can extract it straight into the game folder.
+fn inside_mods(entry: &str) -> Option<&str> {
+    let top = top_segment(entry);
+    top.eq_ignore_ascii_case("mods")
+        .then(|| &entry[top.len() + 1..])
+        .filter(|rest| !rest.is_empty())
+}
+
 /// Decide the install shape for an archive. Standard mods keep a single top
-/// folder, or get one named after the mod when the archive is flat.
+/// folder, or get one named after the mod when the archive is flat or holds
+/// several mods (DefiladeSE also finds mods one folder deeper).
 pub fn classify(entries: &[String], mod_name: &str) -> InstallKind {
     if is_game_root_archive(entries) {
         return InstallKind::GameRoot;
     }
+    let mut inner: Vec<&str> = entries.iter().filter_map(|e| inside_mods(e)).collect();
+    if inner.is_empty() {
+        inner = entries.iter().map(String::as_str).collect();
+    }
     let mut tops: Vec<&str> = Vec::new();
-    for e in entries {
+    for e in inner {
         let t = top_segment(e);
         if !t.is_empty() && !tops.contains(&t) {
             tops.push(t);
         }
     }
-    if tops.len() == 1 {
+    if tops.len() == 1 && !tops[0].eq_ignore_ascii_case("mods") {
         return InstallKind::Standard {
             folder: tops[0].to_string(),
         };
@@ -254,7 +268,7 @@ pub fn install_zip(
         file.read_to_end(&mut data).map_err(|_| bad())?;
         let target = match &kind {
             InstallKind::Standard { folder } => {
-                let rel = strip_top(entry, folder);
+                let rel = strip_top(inside_mods(entry).unwrap_or(entry), folder);
                 standard_dest(game, folder).join(rel)
             }
             InstallKind::GameRoot => {
@@ -493,6 +507,25 @@ mod tests {
             fs::read_to_string(dest.join("scripts/main.gd")).unwrap(),
             "extends Node"
         );
+    }
+
+    #[test]
+    fn install_zip_unwraps_a_mods_folder_and_keeps_other_mods() {
+        let td = TempDir::new("mm-wrapped");
+        let game = td.path().join("game");
+        let zip_path = td.path().join("wrapped.zip");
+        build_zip(&zip_path, &[("mods/gore/mod.json", b"{}"), ("README.md", b"r")]);
+        let gore = InstallKind::Standard { folder: "gore".into() };
+        assert_eq!(install_zip(&game, &zip_path, "Brutal Gore").unwrap(), gore);
+
+        build_zip(&zip_path, &[("mods/a/mod.json", b"{}"), ("mods/b/mod.json", b"{}")]);
+        let pack = InstallKind::Standard { folder: "Two_Mods".into() };
+        assert_eq!(install_zip(&game, &zip_path, "Two Mods").unwrap(), pack);
+
+        for file in ["gore/mod.json", "gore/README.md", "Two_Mods/a/mod.json", "Two_Mods/b/mod.json"] {
+            assert!(game.join("mods").join(file).is_file(), "{file}");
+        }
+        assert!(!game.join("mods/mods").exists());
     }
 
     #[test]

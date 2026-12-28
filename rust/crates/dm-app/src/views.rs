@@ -17,23 +17,36 @@ use crate::widgets::{
 use crate::{hero, images::Images};
 
 const EDGE: f32 = 28.0;
-const GAP: f32 = 14.0;
+const ROW_H: f32 = 84.0;
+const ROW_STEP: f32 = ROW_H + 8.0;
+/// Sortable columns, right to left, with the distance from the row's right
+/// edge to the column's right edge.
+const COLUMNS: [(&str, Sort, f32); 4] = [
+    ("Last update", Sort::Updated, 18.0),
+    ("Size", Sort::Size, 136.0),
+    ("Likes", Sort::Likes, 220.0),
+    ("Downloads", Sort::Downloads, 300.0),
+];
+const COLUMNS_W: f32 = 406.0;
 const STATUS_H: f32 = 40.0;
 const HERO_MIN: f32 = 76.0;
 const SHEET_W: f32 = 480.0;
-const CAPTION: f32 = 64.0;
 
 fn child(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui)) {
     ui.scope_builder(UiBuilder::new().max_rect(rect).layout(layout), add);
 }
 
-fn compact(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=99_999 => format!("{:.1}k", n as f64 / 1e3),
-        100_000..=999_999 => format!("{}k", n / 1_000),
-        _ => format!("{:.1}M", n as f64 / 1e6),
+/// 68485 -> "68,485"
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
     }
+    out
 }
 
 fn size_label(bytes: u64) -> String {
@@ -57,34 +70,6 @@ fn day(iso: &str) -> String {
     month.map_or(String::new(), |m| {
         format!("{} {m} {y}", d.trim_start_matches('0'))
     })
-}
-
-/// Tile rectangles relative to the grid's top-left, and the grid height.
-/// With `lead`, the first tile takes two columns and two rows.
-fn grid(count: usize, width: f32, lead: bool) -> (Vec<Rect>, f32) {
-    let cols = (((width + GAP) / (252.0 + GAP)) as usize).max(2);
-    let w = (width - GAP * (cols - 1) as f32) / cols as f32;
-    let h = (w * 9.0 / 16.0 + CAPTION).round();
-    let lead = lead && cols >= 3;
-    let mut rects = Vec::with_capacity(count);
-    let mut cell = 0;
-    for i in 0..count {
-        let span = if lead && i == 0 { 2.0 } else { 1.0 };
-        while lead && i > 0 && cell / cols < 2 && cell % cols < 2 {
-            cell += 1;
-        }
-        let at = pos2(
-            (cell % cols) as f32 * (w + GAP),
-            (cell / cols) as f32 * (h + GAP),
-        );
-        rects.push(Rect::from_min_size(
-            at,
-            vec2(w * span + GAP * (span - 1.0), h * span + GAP * (span - 1.0)),
-        ));
-        cell += 1;
-    }
-    let bottom = rects.iter().map(|r| r.bottom()).fold(0.0, f32::max);
-    (rects, bottom)
 }
 
 fn mod_picture(
@@ -113,82 +98,129 @@ fn mod_picture(
     picture(painter, &texture, rect, cut, zoom, tint);
 }
 
-fn mod_tile(
+/// Text ending at `right`, vertically centred on `y`.
+fn right_text(ui: &Ui, s: &str, face: Face, size: f32, color: Color32, (right, y): (f32, f32)) {
+    let t = text(s, face, size, color);
+    let w = t.galley(ui.painter()).size().x;
+    t.mid(ui.painter(), right - w, y);
+}
+
+fn mod_row(
     ui: &mut Ui,
     images: &mut Images,
     m: &CatalogMod,
     rect: Rect,
-    installed: bool,
+    (rank, sort, installed): (usize, Sort, bool),
 ) -> Response {
-    let big = rect.width() > 400.0;
-    let response = ui.interact(rect, Id::unique(("tile", m.mod_id)), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &m.name));
+    let response = ui.interact(rect, Id::unique(("mod", m.mod_id)), Sense::click());
+    let (downloads, likes) = (thousands(m.downloads), thousands(m.endorsements));
+    response.widget_info(|| {
+        let label = format!("{rank}. {}, {downloads} downloads, {likes} likes", m.name);
+        WidgetInfo::labeled(Role::Button, true, label)
+    });
     if response.gained_focus() {
         ui.scroll_to_rect(rect, None);
     }
     let h = hover(ui, &response);
-    let cut = if big { 26.0 } else { 16.0 };
-    let caption = if big { 104.0 } else { CAPTION };
-    let art = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - caption));
     plate(
         ui.painter(),
         rect,
-        cut,
+        16.0,
         mix(theme::PLATE, theme::PLATE_HIGH, h),
-        Stroke::NONE,
+        Stroke::new(1.0, mix(theme::LINE, theme::GOLD, h)),
     );
-    let look = (1.0 + 0.05 * h, 0.86 + 0.14 * h);
-    mod_picture(ui, images, Some(m), art, cut, big, look);
+    let y = rect.center().y;
+    let place = rank.to_string();
+    let ink = if rank <= 3 { theme::TEXT } else { theme::DIM };
+    right_text(ui, &place, Face::Title, 20.0, ink, (rect.left() + 42.0, y));
 
+    let art = Rect::from_min_size(
+        pos2(rect.left() + 58.0, rect.top() + 8.0),
+        vec2(121.0, ROW_H - 16.0),
+    );
+    let look = (1.0 + 0.05 * h, 0.9 + 0.1 * h);
+    mod_picture(ui, images, Some(m), art, 10.0, false, look);
+
+    let x = art.right() + 16.0;
+    let width = rect.right() - COLUMNS_W - x;
     let painter = ui.painter();
-    let count = compact(m.downloads);
-    let tag = text(&count, Face::Semi, 14.0, theme::TEXT);
-    let tag_w = tag.galley(painter).size().x + 34.0;
-    let tag_rect = Rect::from_min_size(art.min, vec2(tag_w, 26.0));
-    painter.rect_filled(tag_rect, 0.0, theme::GROUND.gamma_multiply(0.86));
-    icon(
-        painter,
-        Icon::Download,
-        pos2(tag_rect.left() + 14.0, tag_rect.center().y),
-        theme::MUTED,
-    );
-    tag.mid(painter, tag_rect.left() + 26.0, tag_rect.center().y);
-
-    let x = rect.left() + 14.0;
-    let inner = rect.width() - 28.0;
-    let author = m.author.as_deref().unwrap_or("Unknown author");
-    let (size, top) = if big { (24.0, 12.0) } else { (16.0, 10.0) };
-    let name = text(&m.name, Face::Title, size, theme::TEXT)
-        .fit(inner, 1)
-        .at(painter, pos2(x, art.bottom() + top));
-    let mut y = name.bottom() + 2.0;
-    if big {
-        let summary = m.summary.as_deref().unwrap_or("").replace('\n', " ");
-        y = text(&summary, Face::Body, 14.0, theme::MUTED)
-            .fit(inner, 1)
-            .at(painter, pos2(x, y))
-            .bottom()
-            + 2.0;
-    }
+    let name = text(&m.name, Face::Title, 18.0, theme::TEXT)
+        .fit(width, 1)
+        .at(painter, pos2(x, rect.top() + 9.0));
+    let summary = m.summary.as_deref().unwrap_or("").replace('\n', " ");
+    let line = text(&summary, Face::Body, 14.0, theme::MUTED)
+        .fit(width, 1)
+        .at(painter, pos2(x, name.bottom() + 1.0));
     let mut left = x;
+    let top = line.bottom() + 2.0;
     if installed {
-        icon(painter, Icon::Check, pos2(left + 6.0, y + 9.0), theme::GREEN);
+        icon(painter, Icon::Check, pos2(x + 6.0, top + 9.0), theme::GREEN);
         left = text("Installed", Face::Semi, 13.5, theme::GREEN)
-            .at(painter, pos2(left + 18.0, y))
+            .at(painter, pos2(x + 18.0, top))
             .right()
             + 10.0;
     }
-    text(author, Face::Medium, 13.5, theme::DIM)
-        .fit(rect.right() - 14.0 - left, 1)
-        .at(painter, pos2(left, y));
-    plate(
-        painter,
-        rect,
-        cut,
-        Color32::TRANSPARENT,
-        Stroke::new(1.0 + h, mix(theme::LINE, theme::GOLD, h)),
+    let by = format!(
+        "{}, {}",
+        m.author.as_deref().unwrap_or("Unknown author"),
+        m.category()
     );
-    focus_ring(painter, &response, rect);
+    text(&by, Face::Medium, 13.5, theme::DIM)
+        .fit(x + width - left, 1)
+        .at(painter, pos2(left, top));
+
+    let size_text = match m.bytes() {
+        0 => "Unknown".to_string(),
+        bytes => size_label(bytes),
+    };
+    let updated = day(&m.updated_at);
+    for (_, column, inset) in COLUMNS {
+        let (value, size) = match column {
+            Sort::Downloads => (&downloads, 19.0),
+            Sort::Likes => (&likes, 19.0),
+            Sort::Size => (&size_text, 14.5),
+            Sort::Updated => (&updated, 14.5),
+        };
+        let number = size > 15.0;
+        let ink = if column == sort {
+            theme::GOLD
+        } else if number {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        };
+        let face = if number { Face::Semi } else { Face::Medium };
+        right_text(ui, value, face, size, ink, (rect.right() - inset, y));
+    }
+    focus_ring(ui.painter(), &response, rect);
+    response
+}
+
+/// Column title; clicking it sorts the list, an arrow marks the current one.
+fn column_title(ui: &mut Ui, label: &str, on: bool, right: f32, y: f32) -> Response {
+    let t = text(label, Face::Semi, 14.0, theme::TEXT);
+    let w = t.galley(ui.painter()).size().x;
+    let rect = Rect::from_min_max(pos2(right - w - 18.0, y - 15.0), pos2(right + 4.0, y + 15.0));
+    let response = ui.interact(rect, Id::unique(("column", label)), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::Button, true, on, format!("Sort by {label}"))
+    });
+    let h = hover(ui, &response);
+    let color = if on {
+        theme::GOLD
+    } else {
+        mix(theme::MUTED, theme::TEXT, h)
+    };
+    right_text(ui, label, Face::Semi, 14.0, color, (right, y));
+    if on || h > 0.0 {
+        let c = pos2(right - w - 10.0, y + 1.0);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 3.0)],
+            if on { color } else { color.gamma_multiply(h) },
+            Stroke::NONE,
+        ));
+    }
+    focus_ring(ui.painter(), &response, rect);
     response
 }
 
@@ -227,6 +259,9 @@ impl App {
         if self.moving(ui) {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        if self.config.setup_pending {
+            return;
         }
         let height = 44.0 + 14.0 * open;
         let y = rect.bottom() - (HERO_MIN - 44.0) / 2.0 - 12.0 * open - height;
@@ -310,40 +345,35 @@ impl App {
         }
         names.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         let mut changed = false;
-        child(ui, row, Layout::right_to_left(Align::Center), |ui| {
+        child(ui, row, Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (label, sort) in [
-                ("Updated", Sort::Updated),
-                ("New", Sort::New),
-                ("Popular", Sort::Popular),
-            ] {
-                if chip(ui, label, self.sort == sort).clicked() {
-                    self.sort = sort;
+            ScrollArea::horizontal().id_salt("categories").show(ui, |ui| {
+                if chip(ui, "All", self.category.is_none()).clicked() {
+                    self.category = None;
                     changed = true;
                 }
-            }
-            let left = ui.available_width();
-            ui.allocate_ui_with_layout(
-                vec2(left, 30.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_width(left);
-                    ScrollArea::horizontal().id_salt("categories").show(ui, |ui| {
-                        if chip(ui, "All", self.category.is_none()).clicked() {
-                            self.category = None;
-                            changed = true;
-                        }
-                        for (name, _) in names {
-                            let on = self.category.as_deref() == Some(name.as_str());
-                            if chip(ui, &name, on).clicked() {
-                                self.category = (!on).then_some(name);
-                                changed = true;
-                            }
-                        }
-                    });
-                },
-            );
+                for (name, _) in names {
+                    let on = self.category.as_deref() == Some(name.as_str());
+                    if chip(ui, &name, on).clicked() {
+                        self.category = (!on).then_some(name);
+                        changed = true;
+                    }
+                }
+            });
         });
+        let y = row.bottom() + 16.0;
+        let shown = match self.shown.len() {
+            1 => "1 mod".to_string(),
+            n => format!("{n} mods"),
+        };
+        text(&shown, Face::Medium, 14.0, theme::DIM).mid(ui.painter(), row.left() + 58.0, y);
+        for (label, sort, inset) in COLUMNS {
+            let right = row.right() - inset;
+            if column_title(ui, label, self.sort == sort, right, y).clicked() {
+                self.sort = sort;
+                changed = true;
+            }
+        }
         if changed {
             self.refilter();
         }
@@ -356,15 +386,13 @@ impl App {
                 _ => return,
             },
             Load::Waiting => {
-                let (rects, height) = grid(9, ui.available_width(), true);
-                let origin = ui.cursor().min;
+                let width = ui.available_width();
                 let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) * 3.0).sin() as f32;
-                for rect in rects {
+                for _ in 0..6 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
                     let fill = mix(theme::PLATE, theme::PLATE_HIGH, pulse);
-                    let rect = rect.translate(origin.to_vec2());
                     plate(ui.painter(), rect, 16.0, fill, Stroke::NONE);
                 }
-                ui.allocate_space(vec2(1.0, height));
                 return;
             }
             Load::Failed(why) => {
@@ -390,23 +418,25 @@ impl App {
                 return;
             }
         } else {
-            let lead = self.query.is_empty();
-            let (rects, height) = grid(self.shown.len(), ui.available_width(), lead);
-            let origin = ui.cursor().min.to_vec2();
-            let view = ui.clip_rect().expand(240.0);
+            let origin = ui.cursor().min;
+            let size = vec2(ui.available_width(), ROW_H);
+            // Only the rows on screen, plus two each side for keyboard focus.
+            let view = ui.clip_rect();
+            let row_at = |y: f32| ((y - origin.y) / ROW_STEP).floor().max(0.0) as usize;
+            let first = row_at(view.top()).saturating_sub(2);
+            let last = (row_at(view.bottom()) + 3).min(self.shown.len());
             let mut open = None;
-            for (rect, &i) in rects.iter().zip(&self.shown) {
-                let rect = rect.translate(origin);
-                if !rect.intersects(view) {
-                    continue;
-                }
-                let m = &mods[i];
+            for n in first..last {
+                let m = &mods[self.shown[n]];
+                let rect =
+                    Rect::from_min_size(origin + vec2(0.0, n as f32 * ROW_STEP), size);
                 let here = self.installed.iter().any(|x| x.mod_id == m.mod_id);
-                if mod_tile(ui, &mut self.images, m, rect, here).clicked() {
+                let row = (n + 1, self.sort, here);
+                if mod_row(ui, &mut self.images, m, rect, row).clicked() {
                     open = Some(m.mod_id);
                 }
             }
-            ui.allocate_space(vec2(1.0, height));
+            ui.allocate_space(vec2(1.0, self.shown.len() as f32 * ROW_STEP));
             if let Some(id) = open {
                 self.open_mod(id);
             }
@@ -610,6 +640,13 @@ impl App {
                 }
             }
         });
+
+        ui.add_space(24.0);
+        if btn("Run setup again", Kind::Plain).show(ui).clicked() {
+            self.config.setup_pending = true;
+            self.reset_scroll = true;
+            self.save_config();
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui, rect: Rect) {
@@ -750,9 +787,9 @@ impl App {
                 .fit(width, 1)
                 .show(ui);
             let numbers = format!(
-                "{} downloads, {} endorsements",
-                compact(m.downloads),
-                compact(m.endorsements)
+                "{} downloads, {} likes",
+                thousands(m.downloads),
+                thousands(m.endorsements)
             );
             text(&numbers, Face::Medium, 14.5, theme::MUTED).show(ui);
             ui.add_space(8.0);
@@ -920,6 +957,11 @@ fn target(m: &CatalogMod, file: &CatalogFile) -> Target {
 }
 
 impl eframe::App for App {
+    /// Also runs while minimized, so a finished download is still noticed.
+    fn logic(&mut self, _ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        self.tick();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
@@ -929,16 +971,20 @@ impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.images.poll(&ctx);
-        self.tick();
 
         let full = ctx.content_rect();
         ui.set_clip_rect(full);
         ui.painter().rect_filled(full, 0.0, theme::GROUND);
         let body = Rect::from_min_max(full.min, full.max - vec2(0.0, STATUS_H));
-        let hero_max = (full.width() * 0.235).clamp(240.0, 400.0).min(full.height() * 0.42);
+        let hero_max = (full.width() * 0.125).clamp(140.0, 210.0);
         let hero_h = (hero_max - self.scroll).clamp(HERO_MIN, hero_max);
         let open = (hero_h - HERO_MIN) / (hero_max - HERO_MIN);
-        let bar_h = if self.tab == Tab::Catalogue { 106.0 } else { 64.0 };
+        let setup = self.config.setup_pending;
+        let bar_h = match self.tab {
+            _ if setup => 0.0,
+            Tab::Catalogue => 142.0,
+            _ => 64.0,
+        };
         let bar_top = body.top() + hero_h;
 
         // The page scrolls under the banner, which shrinks to a strip.
@@ -968,6 +1014,7 @@ impl App {
                 ui.set_width(ui.available_width() - EDGE);
                 ui.add_space(hero_max + bar_h + 18.0);
                 match self.tab {
+                    _ if setup => self.setup(ui),
                     Tab::Catalogue => self.catalogue(ui),
                     Tab::Installed => self.installed_list(ui),
                     Tab::Settings => self.settings(ui),
@@ -982,7 +1029,9 @@ impl App {
         let banner = Rect::from_min_size(body.min, vec2(body.width(), hero_h));
         self.banner(ui, banner, open);
         let bar = Rect::from_min_size(pos2(body.left(), bar_top), vec2(body.width(), bar_h));
-        self.bar(ui, bar);
+        if !setup {
+            self.bar(ui, bar);
+        }
         self.status_bar(ui, Rect::from_min_max(pos2(full.left(), body.bottom()), full.max));
         self.sheet(&ctx, body);
         self.confirm_dialog(&ctx);
@@ -992,19 +1041,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grid_tiles_never_overlap() {
-        for (count, width) in [(1, 900.0), (9, 904.0), (40, 1224.0), (7, 400.0), (30, 1800.0)] {
-            let (rects, height) = grid(count, width, true);
-            for (i, a) in rects.iter().enumerate() {
-                assert!(a.right() <= width + 0.5 && a.bottom() <= height + 0.5);
-                for b in &rects[i + 1..] {
-                    assert!(!a.shrink(1.0).intersects(b.shrink(1.0)), "{a:?} {b:?}");
-                }
-            }
-        }
-    }
 
     /// Drives the real window in memory. Set DM_SHOTS to a folder to get pictures.
     #[test]
@@ -1030,6 +1066,8 @@ mod tests {
                 move |ui, app: &mut Option<App>| {
                     if app.is_none() {
                         theme::install(ui.ctx());
+                        // Mod names from Nexus come in every script.
+                        ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
                         let mut new = App::new(config.clone(), ui.ctx());
                         new.config.still = true;
                         new.catalog = Load::Ready(mods.clone());
@@ -1057,6 +1095,12 @@ mod tests {
         let state = |h: &mut egui_kittest::Harness<Option<App>>, f: &dyn Fn(&mut App)| {
             f(h.state_mut().as_mut().unwrap());
         };
+        state(&mut harness, &|a| a.config.setup_pending = true);
+        shoot(&mut harness, "setup");
+        harness.set_size(vec2(960.0, 640.0));
+        shoot(&mut harness, "setup-small");
+        harness.set_size(vec2(1280.0, 840.0));
+        state(&mut harness, &|a| a.config.setup_pending = false);
         shoot(&mut harness, "catalogue");
 
         state(&mut harness, &|a| a.go(Tab::Installed));
@@ -1107,13 +1151,21 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         shoot(&mut harness, "catalogue-scrolled");
+        state(&mut harness, &|a| {
+            a.sort = Sort::Likes;
+            a.refilter();
+        });
+        harness.set_size(vec2(960.0, 640.0));
+        shoot(&mut harness, "likes-small");
     }
 
     #[test]
     fn labels_read_well() {
         assert_eq!(day("2026-12-05T17:14:21Z"), "5 Dec 2026");
         assert_eq!(day(""), "");
-        assert_eq!(compact(68_485), "68.5k");
+        assert_eq!(thousands(68_485), "68,485");
+        assert_eq!(thousands(594), "594");
+        assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(size_label(1_149_276_160), "1.1 GB");
         assert_eq!(size_label(500), "1 KB");
     }

@@ -51,32 +51,42 @@ pub fn steam_libraries(vdf_path: &str) -> Vec<String> {
     steam_libraries_from_text(&text)
 }
 
-/// Candidate Defilade folders from the default Steam location and any library roots.
+/// Steam's own folder: the usual place, then where Windows says it is.
+fn steam_dirs() -> Vec<PathBuf> {
+    let usual = std::env::var("ProgramFiles(x86)")
+        .ok()
+        .map(|pf| Path::new(&pf).join("Steam"));
+    let registered = windows_registry::CURRENT_USER
+        .open(r"Software\Valve\Steam")
+        .and_then(|key| key.get_string("SteamPath"))
+        .ok()
+        .map(|dir| PathBuf::from(dir.replace('/', r"\")));
+    usual.into_iter().chain(registered).collect()
+}
+
+/// Defilade folders in Steam's own library and in every other one it lists.
 pub fn discover_game_roots() -> Vec<String> {
-    let mut out = Vec::new();
-    let pf = std::env::var("ProgramFiles(x86)").unwrap_or_default();
-    if !pf.is_empty() {
-        let cand = Path::new(&pf)
-            .join("Steam")
-            .join("steamapps")
-            .join("common")
-            .join("Defilade");
-        let cand = cand.to_string_lossy().into_owned();
-        if is_game_root(&cand) {
-            out.push(cand);
-        }
-    }
-    let steam = Path::new(&pf).join("Steam");
-    let vdf = steam.join("steamapps").join("libraryfolders.vdf");
-    for lib in steam_libraries(&vdf.to_string_lossy()) {
-        let cand = Path::new(&lib)
-            .join("steamapps")
-            .join("common")
-            .join("Defilade")
-            .to_string_lossy()
-            .into_owned();
-        if is_game_root(&cand) && !out.contains(&cand) {
-            out.push(cand);
+    game_roots_in(&steam_dirs())
+}
+
+fn game_roots_in(steam_dirs: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for steam in steam_dirs {
+        let vdf = steam.join("steamapps").join("libraryfolders.vdf");
+        // The file escapes its backslashes.
+        let libraries = steam_libraries(&vdf.to_string_lossy())
+            .into_iter()
+            .map(|lib| PathBuf::from(lib.replace(r"\\", r"\")));
+        for library in libraries.chain([steam.clone()]) {
+            let root = library
+                .join("steamapps")
+                .join("common")
+                .join("Defilade")
+                .to_string_lossy()
+                .into_owned();
+            if is_game_root(&root) && !out.iter().any(|known| known.eq_ignore_ascii_case(&root)) {
+                out.push(root);
+            }
         }
     }
     out
@@ -85,10 +95,11 @@ pub fn discover_game_roots() -> Vec<String> {
 /// A picture Steam already keeps on this PC for Defilade (`library_hero.jpg`,
 /// `logo.png`). Read in place, so no game art ships with the manager.
 pub fn steam_art(file_name: &str) -> Option<PathBuf> {
-    let pf = std::env::var("ProgramFiles(x86)").ok()?;
-    let root = Path::new(&pf)
-        .join("Steam/appcache/librarycache")
-        .join(STEAM_APP_ID);
+    steam_dirs().iter().find_map(|steam| art_in(steam, file_name))
+}
+
+fn art_in(steam: &Path, file_name: &str) -> Option<PathBuf> {
+    let root = steam.join("appcache/librarycache").join(STEAM_APP_ID);
     let direct = root.join(file_name);
     if direct.is_file() {
         return Some(direct);
@@ -155,7 +166,18 @@ mod tests {
     }
 
     #[test]
-    fn discover_game_roots_returns_vec() {
-        let _roots: Vec<String> = discover_game_roots();
+    fn game_is_found_in_a_second_steam_library() {
+        let base = std::env::temp_dir().join(format!("dm-steam-{}", std::process::id()));
+        let (steam, library) = (base.join("steam"), base.join("library"));
+        let game = library.join("steamapps").join("common").join("Defilade");
+        std::fs::create_dir_all(steam.join("steamapps")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("Defilade.exe"), b"").unwrap();
+        let escaped = library.to_string_lossy().replace('\\', r"\\");
+        let vdf = format!("\"0\" {{ \"path\" \"{escaped}\" }}");
+        std::fs::write(steam.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
+        let roots = game_roots_in(&[steam.clone(), steam]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(roots, [game.to_string_lossy()]);
     }
 }

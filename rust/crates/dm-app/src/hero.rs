@@ -14,7 +14,7 @@ use crate::widgets::text;
 const ART: Vec2 = Vec2::new(1920.0, 620.0);
 const VIEW_LEFT: f32 = 672.0;
 const VIEW_WIDTH: f32 = 1200.0;
-const SNOW_TOP: f32 = 330.0;
+const SNOW_TOP: f32 = 236.0;
 /// Lettering inside Steam's 640x360 logo canvas.
 const LOGO_UV: Rect = Rect {
     min: Pos2::new(48.0 / 640.0, 126.0 / 360.0),
@@ -64,7 +64,7 @@ pub fn paint(
         let left = VIEW_LEFT + 40.0 * (t * 0.05).sin();
         let scale = rect.width() / VIEW_WIDTH;
         // Folding the banner slides down to empty snow, where the logo stays readable.
-        let top = 6.0 + 6.0 * (t * 0.037).cos() + SNOW_TOP * (1.0 - open);
+        let top = 104.0 + 6.0 * (t * 0.037).cos() + SNOW_TOP * (1.0 - open);
         let uv = Rect::from_min_size(
             pos2(left / ART.x, top / ART.y),
             vec2(VIEW_WIDTH / ART.x, rect.height() / scale / ART.y),
@@ -75,10 +75,11 @@ pub fn paint(
         snow(&painter, rect, t);
     }
 
-    let width = lerp(236.0..=(rect.width() * 0.4).clamp(340.0, 620.0), open);
+    let full = (rect.height() - 62.0).max(46.0) * LOGO_RATIO;
+    let width = lerp(236.0..=full, open);
     let size = vec2(width, width / LOGO_RATIO);
     let y = lerp(
-        rect.center().y..=(rect.bottom() - 34.0 - size.y / 2.0),
+        rect.center().y..=(rect.bottom() - 28.0 - size.y / 2.0),
         open,
     );
     let place = Rect::from_min_size(pos2(rect.left() + 28.0, y - size.y / 2.0), size);

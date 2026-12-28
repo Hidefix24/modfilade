@@ -46,15 +46,12 @@ pub fn snapshot(dir: &str) -> Vec<WatchFile> {
     out
 }
 
-/// The watch folder: the player's config, falling back to `~/Downloads`.
+/// The watch folder: the player's config, falling back to Windows' Downloads folder.
 pub fn watch_folder(config_watch_folder: &str) -> PathBuf {
     if !config_watch_folder.is_empty() {
         return PathBuf::from(config_watch_folder);
     }
-    match dirs::home_dir() {
-        Some(home) => home.join("Downloads"),
-        None => PathBuf::new(),
-    }
+    dirs::download_dir().unwrap_or_default()
 }
 
 /// Names that are worth installing.

@@ -39,7 +39,9 @@ pub struct CatalogMod {
     pub downloads: u64,
     #[serde(default)]
     pub endorsements: u64,
-    pub created_at: String,
+    /// In kilobytes, as Nexus reports it.
+    #[serde(default)]
+    pub file_size: Option<u64>,
     pub updated_at: String,
     #[serde(default)]
     pub adult_content: bool,
@@ -66,6 +68,10 @@ impl CatalogMod {
 
     pub fn category(&self) -> &str {
         self.mod_category.as_ref().map_or("Other", |c| &c.name)
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.file_size.unwrap_or(0) * 1024
     }
 
     /// Every word of `query` must appear in the name, author, category or summary.
@@ -199,7 +205,7 @@ fn load_page(offset: usize) -> Result<(Vec<CatalogMod>, usize), NexusError> {
     parse_mods(&graphql(format!(
         "{{ mods(filter:{{gameDomainName:[{{value:\"{GAME_DOMAIN}\"}}]}}, \
          sort:[{{createdAt:{{direction:ASC}}}}], offset:{offset}, count:{PAGE}){{ totalCount nodes{{ modId name \
-         summary version author downloads endorsements createdAt updatedAt adultContent thumbnailUrl \
+         summary version author downloads endorsements fileSize updatedAt adultContent thumbnailUrl \
          thumbnailLargeUrl thumbnailBlurredUrl modCategory{{name}} }} }} }}"
     ))?)
 }
@@ -263,12 +269,13 @@ pub fn image_bytes(url: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    const MODS: &str = r#"{"data":{"mods":{"totalCount":293,"nodes":[{"modId":203,"name":"The Undead - Zombie Mod","summary":null,"version":"1","author":"Ann","downloads":5,"endorsements":1,"createdAt":"2026-12-03T10:48:47Z","updatedAt":"2026-12-25T17:14:21Z","adultContent":true,"thumbnailUrl":"t","thumbnailLargeUrl":"l","thumbnailBlurredUrl":"b","modCategory":{"name":"Gameplay"}}]}}}"#;
+    const MODS: &str = r#"{"data":{"mods":{"totalCount":293,"nodes":[{"modId":203,"name":"The Undead - Zombie Mod","summary":null,"version":"1","author":"Ann","downloads":5,"endorsements":1,"fileSize":86,"createdAt":"2026-12-03T10:48:47Z","updatedAt":"2026-12-25T17:14:21Z","adultContent":true,"thumbnailUrl":"t","thumbnailLargeUrl":"l","thumbnailBlurredUrl":"b","modCategory":{"name":"Gameplay"}}]}}}"#;
 
     #[test]
     fn mods_decode_and_match_every_word() {
         let m = parse_mods(MODS).unwrap().0.remove(0);
         assert_eq!(parse_mods(MODS).unwrap().1, 293);
+        assert_eq!(m.bytes(), 86 * 1024);
         assert!(m.matches("zombie ANN"));
         assert!(!m.matches("zombie tank"));
         assert!(m.matches(""));

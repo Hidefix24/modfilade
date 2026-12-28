@@ -13,6 +13,8 @@ pub struct Config {
     pub watch_folder: String,
     /// Freeze the animated battlefield and transitions.
     pub still: bool,
+    /// Show the first-launch page until the player finishes it.
+    pub setup_pending: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
