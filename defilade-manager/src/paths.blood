@@ -1,0 +1,53 @@
+/// Game-folder discovery for Defilade: Steam library scan plus manual override.
+namespace manager
+
+pub const GAME_DOMAIN: str = "defilade"
+pub const GAME_ID: str = "11349"
+
+/// Whether `path` looks like a Defilade install (contains Defilade.exe).
+pub fn is_game_root(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(path, "Defilade.exe")) ?? false
+}
+
+/// Parse one `libraryfolders.vdf` "path" value: `"path"  "C:\\..."`.
+/// Returns the first quoted path after the key, or None.
+pub fn parse_vdf_path(text: str) -> Option<str> {
+    let needle: str = "\"path\""
+    let at = std.text.find(text, needle) ?? return .None
+    let rest: str = text[at + needle.len()..].clone()
+    let q1 = std.text.find(rest, "\"") ?? return .None
+    let after: str = rest[q1 + 1..].clone()
+    let q2 = std.text.find(after, "\"") ?? return .None
+    let raw: str = after[..q2].clone()
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+/// Find Steam library roots from a `libraryfolders.vdf` file. Empty list on any failure.
+pub fn steam_libraries(vdf_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = std.sys.Fs.read_text(vdf_path) ?? return out
+    let rest: str = text.clone()
+    loop {
+        let found = parse_vdf_path(rest) ?? break
+        rest = rest[std.text.find(rest, "\"path\"")? + 6..].clone()
+        out.push(found)
+    }
+    out
+}
+
+/// Candidate Defilade folders from the default Steam location and any library roots.
+pub fn discover_game_roots() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let pf = std.sys.Env.var("ProgramFiles(x86)") ?? ""
+    if !pf.is_empty() {
+        let cand = std.path.join(std.path.join(std.path.join(pf, "Steam"), "steamapps"), std.path.join("common", "Defilade"))
+        if is_game_root(cand) { out.push(cand) }
+    }
+    let steam = std.path.join(pf, "Steam")
+    let vdf = std.path.join(std.path.join(steam, "steamapps"), "libraryfolders.vdf")
+    for lib in steam_libraries(vdf) {
+        let cand = std.path.join(std.path.join(lib, "steamapps"), std.path.join("common", "Defilade"))
+        if is_game_root(cand) && !out.contains(cand) { out.push(cand) }
+    }
+    out
+}
