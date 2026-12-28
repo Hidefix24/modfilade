@@ -152,6 +152,11 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
         if s.selected_mod_name != "" {
             v.col("files", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
                 v.text("heading", "FILES — ${s.selected_mod_name}", head_st(mut v, text))
+                v.text("hint", "Download is free-account blocked (403). Open the Nexus page, download the file, then import it below.", sub_st(mut v, muted))
+                v.row("import_row", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+                    v.button_styled("open_page", "OPEN NEXUS PAGE", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .OpenModPage { mod_id: s.selected_mod_id })
+                    v.field("import_path", "Path to downloaded .zip or .pck", "", ui.FieldSpec {}, |move value| .InstallFile { path: value, mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
+                })
                 if s.files.len() == 0 {
                     v.text("no_files", "Loading...", sub_st(mut v, muted))
                 }
@@ -289,8 +294,10 @@ priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Clien
                 file_versions(id, s.api_key.clone())?
             } catch {
                 err => {
+                    // The versions list is unreliable for this game; keep the
+                    // primary file version (already loaded) as the install target.
                     s.busy = false
-                    s.status = describe_nexus(err)
+                    s.status = "Versions list unavailable (Nexus). Use the primary file below, or open the Nexus page and import."
                     return
                 }
             }
