@@ -45,6 +45,7 @@ pub struct App {
     status: str = ""
     busy: bool = false
     generation: u64 = 0
+    watching: bool = false
 }
 
 priv fn send_change(move change: ui.FieldChange) -> Msg { .Noop }
@@ -68,21 +69,47 @@ pub fn main() -> u8 {
             status: "Welcome. Set your Nexus API key, then search for a mod.",
             busy: false,
             generation: 0,
+            watching: false,
         }
-        ui.app.run("Defilade Mod Manager", 900.0, 640.0, initial, draw, on)
+        ui.app.run("Defilade Mod Manager", 1024.0, 720.0, initial, draw, on)
     }
 }
 
 // Defilade-inspired tactical HUD: near-black ground, hairline-bordered
 // translucent panels, condensed uppercase labels, olive accent, red only
 // for danger. Colors are packed 0xRRGGBB via ui.Color.from_rgb.
+//
+// Tokens (4-pt spacing scale):
+//   4 = hairline gap, 8 = tight group, 12 = panel pad, 16 = section gap, 24 = frame pad
 priv fn col(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+// Ground / panels
+priv fn tok_bg(mut v: ui.View<Msg>) -> ui.Color { col(0x0a0b0d, 1.0) }
+priv fn tok_panel(mut v: ui.View<Msg>) -> ui.Color { col(0x121316, 1.0) }
+priv fn tok_panel2(mut v: ui.View<Msg>) -> ui.Color { col(0x1a1c20, 1.0) }
+priv fn tok_panel3(mut v: ui.View<Msg>) -> ui.Color { col(0x22242a, 1.0) }
+// Lines
+priv fn tok_line(mut v: ui.View<Msg>) -> ui.Color { col(0x454a54, 1.0) }
+priv fn tok_line_hi(mut v: ui.View<Msg>) -> ui.Color { col(0x6b7079, 1.0) }
+// Ink: body text is never gray-on-black (contrast >= 4.5:1)
+priv fn tok_text(mut v: ui.View<Msg>) -> ui.Color { col(0xe8e6e1, 1.0) }
+priv fn tok_muted(mut v: ui.View<Msg>) -> ui.Color { col(0xc9c5bd, 1.0) }
+// Accent: olive (command), amber (attention), red (danger only)
+priv fn tok_olive(mut v: ui.View<Msg>) -> ui.Color { col(0x9db05c, 1.0) }
+priv fn tok_olive_dim(mut v: ui.View<Msg>) -> ui.Color { col(0x6f8152, 1.0) }
+priv fn tok_olive_bg(mut v: ui.View<Msg>) -> ui.Color { col(0x2e3a1e, 1.0) }
+priv fn tok_olive_hover(mut v: ui.View<Msg>) -> ui.Color { col(0x3d4d28, 1.0) }
+priv fn tok_warn(mut v: ui.View<Msg>) -> ui.Color { col(0xe0b93c, 1.0) }
+priv fn tok_warn_bg(mut v: ui.View<Msg>) -> ui.Color { col(0x2a2410, 0.95) }
+priv fn tok_danger(mut v: ui.View<Msg>) -> ui.Color { col(0xd84a3a, 1.0) }
+priv fn tok_danger_bg(mut v: ui.View<Msg>) -> ui.Color { col(0x3a1c18, 1.0) }
 
 priv fn panel_st(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId {
     v.style(ui.Style.plain()
         .with_bg(bg)
         .with_border(1.0, border)
-        .with_pad(ui.Insets.all(12.0)))
+        .with_pad(ui.Insets.all(12.0))
+        .with_radius(3.0))
 }
 
 priv fn head_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
@@ -97,134 +124,229 @@ priv fn body_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
     v.style(ui.Style.plain().with_font(ui.Font.sized(12.5, ui.FACE_REGULAR)).with_color(color))
 }
 
-priv fn hud_button_st(mut v: ui.View<Msg>, bg: ui.Color, fg: ui.Color, border: ui.Color) -> ui.StyleId {
-    v.style(ui.Style.plain()
-        .with_bg(bg)
-        .with_border(1.0, border)
-        .with_pad(ui.Insets.xy(10.0, 6.0))
-        .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
-        .with_color(fg))
+priv fn mono_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_MONO)).with_color(color))
 }
 
+// Button with hover/pressed states. `primary` is olive; others are neutral.
+priv fn hud_button_st(mut v: ui.View<Msg>, bg: ui.Color, fg: ui.Color, border: ui.Color, primary: bool) -> ui.StyleId {
+    let st = if primary {
+        ui.Style.plain()
+            .with_bg(bg)
+            .with_border(1.0, border)
+            .with_pad(ui.Insets.xy(10.0, 6.0))
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            .with_color(fg)
+            .with_radius(3.0)
+            .with_hover_bg(col(0x3d4d28, 1.0))
+            .with_hover_border(col(0x9db05c, 1.0))
+            .with_pressed_bg(col(0x243016, 1.0))
+            .with_pressed_border(col(0x6f8152, 1.0))
+    } else {
+        ui.Style.plain()
+            .with_bg(bg)
+            .with_border(1.0, border)
+            .with_pad(ui.Insets.xy(10.0, 6.0))
+            .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+            .with_color(fg)
+            .with_radius(3.0)
+            .with_hover_bg(col(0x22242a, 1.0))
+            .with_hover_border(col(0x6b7079, 1.0))
+            .with_pressed_bg(col(0x16171a, 1.0))
+            .with_pressed_border(col(0x454a54, 1.0))
+    }
+    v.style(st)
+}
+
+// Entry fade for results/versions: mounts rise and fade in once.
+priv fn enter_st(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { fade_enter: true, enter_dy: 6.0, bg: .Some(bg), border: .Some(border), border_w: 1.0, pad: ui.Insets.all(12.0), radius: 3.0 })
+}
+
+// Text-field surface: quiet inset so input rows read as controls, not panels.
+priv fn field_spec(mut v: ui.View<Msg>) -> ui.FieldSpec {
+    let st = v.style(ui.Style.plain()
+        .with_bg(col(0x0c0d0f, 1.0))
+        .with_border(1.0, col(0x454a54, 1.0))
+        .with_pad(ui.Insets.xy(8.0, 6.0))
+        .with_radius(3.0)
+        .with_font(ui.Font.sized(12.5, ui.FACE_REGULAR))
+        .with_color(col(0xe8e6e1, 1.0))
+        .with_hover_border(col(0x6b7079, 1.0))
+        .with_pressed_border(col(0x9db05c, 1.0)))
+    ui.FieldSpec { style: st }
+}
+
+// Command console: header bar (title, state, launch), then two columns.
+// Left: connection + search + files. Right: installed + status.
+// A slow tactical sweep runs behind the header canvas only.
 priv fn draw(s: App, mut v: ui.View<Msg>) {
-    let bg_panel = col(0x17181c, 0.92)
-    let bg_panel2 = col(0x1f2126, 0.92)
-    let border = col(0x4a4e57, 1.0)
-    let border_hi = col(0x6b7079, 1.0)
+    let bg = col(0x0a0b0d, 1.0)
+    let panel = col(0x121316, 1.0)
+    let panel2 = col(0x1a1c20, 1.0)
+    let panel3 = col(0x22242a, 1.0)
+    let line = col(0x454a54, 1.0)
+    let line_hi = col(0x6b7079, 1.0)
     let text = col(0xe8e6e1, 1.0)
-    let muted = col(0xa8a49c, 1.0)
+    let muted = col(0xc9c5bd, 1.0)
     let olive = col(0x9db05c, 1.0)
     let olive_dim = col(0x6f8152, 1.0)
+    let olive_bg = col(0x2e3a1e, 1.0)
     let warn = col(0xe0b93c, 1.0)
+    let warn_bg = col(0x2a2410, 0.95)
     let danger = col(0xd84a3a, 1.0)
-    let root_st = v.style(ui.Style.plain().with_bg(col(0x0a0b0d, 1.0)).with_pad(ui.Insets.all(14.0)))
+    let danger_bg = col(0x3a1c18, 1.0)
+    let root_st = v.style(ui.Style.plain().with_bg(bg).with_pad(ui.Insets.all(16.0)))
     v.col("root", ui.Box { gap: 12.0, style: root_st }, |mut v| {
-        v.col("header", ui.Box { h: .Hug, gap: 2.0 }, |mut v| {
-            v.text("title", "DEFILADE — MOD MANAGER", head_st(mut v, text))
-            v.text("subtitle", "Nexus Mods · search, download, install", sub_st(mut v, muted))
-        })
-        v.col("settings", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
-            v.text("heading", "CONNECTION", head_st(mut v, text))
-            v.row("settings_row", ui.Box { h: .Hug, gap: 10.0 }, |mut v| {
-                v.field("api_key", "Nexus API key", s.api_key, ui.FieldSpec {}, |move value| .SetApiKey { value })
-                v.field("game_root", "Game folder", s.game_root, ui.FieldSpec {}, |move value| .SetGameRoot { value })
+        // Header: title, state chip, launch.
+        v.col("header", ui.Box { gap: 0.0, style: panel_st(mut v, panel, line) }, |mut v| {
+            v.row("header_row", ui.Box { h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                v.text("title", "DEFILADE — MOD MANAGER", head_st(mut v, text))
+                v.text("state", if s.watching { "· WATCHING DOWNLOADS" } else if s.busy { "· WORKING" } else { "· READY" }, sub_st(mut v, if s.watching || s.busy { olive } else { muted }))
+                v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                v.button_styled("launch", "LAUNCH DEFILADE", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .LaunchGame)
             })
-            v.field("watch_folder", "Watch folder (Downloads)", s.watch_folder, ui.FieldSpec {}, |move value| .SetWatchFolder { value })
-            if s.api_key.is_empty() {
-                v.col("key_hint", ui.Box { gap: 2.0, style: panel_st(mut v, col(0x2a2410, 0.9), warn) }, |mut v| {
-                    v.text("t", "NO API KEY YET", sub_st(mut v, warn))
-                    v.text("d", "Search works without a key, but downloads need one. Get it free on Nexus under your account: API access.", sub_st(mut v, muted))
-                })
-            }
+            v.canvas("header_sweep", ui.Size { w: 960.0, h: 26.0 }, |mut c, t| {
+                let ink = ui.canvas.StrokeStyle.plain(col(0x2e3a1e, 0.9))
+                let ink_hi = ui.canvas.StrokeStyle.plain(col(0x9db05c, 0.9))
+                let w: f32 = 960.0
+                let h: f32 = 26.0
+                let phase = (t.ns % 8000000000u64).to_f32() / 8000000000.0
+                let x: f32 = phase * (w + 120.0) - 60.0
+                let i: u64 = 0
+                while i < 33 {
+                    let gx = i.to_f32() * 32.0
+                    c.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, h), ink)
+                    i += 1
+                }
+                c.line(ui.canvas.Pt.new(0.0, 13.0), ui.canvas.Pt.new(w, 13.0), ink)
+                c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ink_hi)
+            })
         })
-        v.col("search", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
-            v.text("heading", "SEARCH MODS", head_st(mut v, text))
-            v.text("hint", "Type at least 3 letters", sub_st(mut v, muted))
-            v.field("search", "Search mods (3+ letters)", s.search, ui.FieldSpec {}, |move value| .SearchTyped { value })
-            if s.busy {
-                v.text("busy", "SEARCHING NEXUS...", sub_st(mut v, olive))
-            }
-            if s.results.len() == 0 && s.search.len() >= 3u64 && !s.busy {
-                v.text("empty_results", "No results yet.", sub_st(mut v, muted))
-            }
-            for r in s.results {
-                let label: str = "${r.name}  (v${r.version}) — ${r.downloads} downloads"
-                v.col("result_${r.game_scoped_id}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
-                    v.text("name", label, body_st(mut v, text))
-                    v.text("meta", "by ${r.author.name} · ${r.category.name}", sub_st(mut v, muted))
-                    v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                        v.button_styled("select_${r.game_scoped_id}", "DETAILS", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .SelectMod { id: parse_u64(r.game_scoped_id), name: r.name.clone() })
+        // Two columns: left = work, right = state.
+        v.row("columns", ui.Box { gap: 16.0 }, |mut v| {
+            // LEFT: connection, search, files.
+            v.col("left", ui.Box { gap: 12.0 }, |mut v| {
+                v.col("settings", ui.Box { gap: 8.0, style: panel_st(mut v, panel, line) }, |mut v| {
+                    v.text("heading", "CONNECTION", head_st(mut v, text))
+                    v.row("settings_row", ui.Box { h: .Hug, gap: 10.0 }, |mut v| {
+                        v.field("api_key", "Nexus API key", s.api_key, field_spec(mut v), |move value| .SetApiKey { value })
+                        v.field("game_root", "Game folder", s.game_root, field_spec(mut v), |move value| .SetGameRoot { value })
+                    })
+                    v.field("watch_folder", "Watch folder (Downloads)", s.watch_folder, field_spec(mut v), |move value| .SetWatchFolder { value })
+                    if s.api_key.is_empty() {
+                        v.col("key_hint", ui.Box { gap: 4.0, style: panel_st(mut v, warn_bg, warn) }, |mut v| {
+                            v.text("t", "NO API KEY YET", sub_st(mut v, warn))
+                            v.text("d", "Search works without a key, but downloads need one. Get it free on Nexus under your account: API access.", sub_st(mut v, muted))
+                        })
+                    }
+                })
+                v.col("search", ui.Box { gap: 8.0, style: panel_st(mut v, panel, line) }, |mut v| {
+                    v.text("heading", "SEARCH MODS", head_st(mut v, text))
+                    v.text("hint", "Type at least 3 letters", sub_st(mut v, muted))
+                    v.field("search", "Search mods (3+ letters)", s.search, field_spec(mut v), |move value| .SearchTyped { value })
+                    if s.busy {
+                        v.text("busy", "SEARCHING NEXUS...", sub_st(mut v, olive))
+                    }
+                    if s.results.len() == 0 && s.search.len() >= 3u64 && !s.busy {
+                        v.text("empty_results", "No results yet.", sub_st(mut v, muted))
+                    }
+                    v.scroll("results_scroll", ui.Box { h: .Fixed { pt: 210.0 }, gap: 8.0 }, |mut v| {
+                        for r in s.results {
+                            let label: str = "${r.name}  (v${r.version}) — ${r.downloads} downloads"
+                            v.col("result_${r.game_scoped_id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
+                                v.text("name", label, body_st(mut v, text))
+                                v.text("meta", "by ${r.author.name} · ${r.category.name}", sub_st(mut v, muted))
+                                v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                                    v.button_styled("select_${r.game_scoped_id}", "DETAILS", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .SelectMod { id: parse_u64(r.game_scoped_id), name: r.name.clone() })
+                                })
+                            })
+                        }
                     })
                 })
-            }
-        })
-        if s.selected_mod_name != "" {
-            v.col("files", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
-                v.text("heading", "FILES — ${s.selected_mod_name}", head_st(mut v, text))
-                v.text("hint", "Download is free-account blocked (403). Open the Nexus page, download the file, then import it below.", sub_st(mut v, muted))
-                v.row("import_row", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
-                    v.button_styled("open_page", "OPEN NEXUS PAGE", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .OpenModPage { mod_id: s.selected_mod_id })
-                    v.button_styled("watch_page", "DOWNLOAD & AUTO-INSTALL", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .WatchDownloads { mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone(), folder: "", attempts: 0 })
-                    v.field("import_path", "Path to downloaded .zip or .pck", "", ui.FieldSpec {}, |move value| .InstallFile { path: value, mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
-                })
-                if s.files.len() == 0 {
-                    v.text("no_files", "Loading...", sub_st(mut v, muted))
+                if s.selected_mod_name != "" {
+                    v.col("files", ui.Box { gap: 8.0, style: panel_st(mut v, panel, line) }, |mut v| {
+                        v.text("heading", "FILES — ${s.selected_mod_name}", head_st(mut v, text))
+                        v.text("hint", "Download is free-account blocked (403). Open the Nexus page, download the file, then import it below.", sub_st(mut v, muted))
+                        v.row("import_row", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+                            v.button_styled("open_page", "OPEN NEXUS PAGE", hud_button_st(mut v, panel3, text, line, false), .OpenModPage { mod_id: s.selected_mod_id })
+                            v.button_styled("watch_page", "DOWNLOAD & AUTO-INSTALL", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .WatchDownloads { mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone(), folder: "", attempts: 0 })
+                        })
+                        v.field("import_path", "Path to downloaded .zip or .pck", "", field_spec(mut v), |move value| .InstallFile { path: value, mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
+                        if s.files.len() == 0 {
+                            v.text("no_files", "Loading...", sub_st(mut v, muted))
+                        }
+                        v.scroll("files_scroll", ui.Box { h: .Fixed { pt: 150.0 }, gap: 8.0 }, |mut v| {
+                            for f in s.files {
+                                let label: str = "v${f.version} — ${f.file_name} (${f.file_size} bytes)"
+                                v.col("file_${f.id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
+                                    v.text("name", label, body_st(mut v, text))
+                                    v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                        v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                                        v.button_styled("versions_${f.id}", "VERSIONS", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .SelectFile { id: f.id, name: f.file_name.clone() })
+                                    })
+                                })
+                            }
+                        })
+                    })
                 }
-                for f in s.files {
-                    let label: str = "v${f.version} — ${f.file_name} (${f.file_size} bytes)"
-                    v.col("file_${f.id}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
-                        v.text("name", label, body_st(mut v, text))
-                        v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            v.button_styled("versions_${f.id}", "VERSIONS", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .SelectFile { id: f.id, name: f.file_name.clone() })
+                if s.versions.len() > 0 {
+                    v.col("versions", ui.Box { gap: 8.0, style: panel_st(mut v, panel, line) }, |mut v| {
+                        v.text("heading", "VERSIONS", head_st(mut v, text))
+                        v.text("hint", "Pick one to install", sub_st(mut v, muted))
+                        v.scroll("versions_scroll", ui.Box { h: .Fixed { pt: 150.0 }, gap: 8.0 }, |mut v| {
+                            for ver in s.versions {
+                                let label: str = "v${ver.version} — ${ver.file_name} (${ver.file_size} bytes)"
+                                v.col("version_${ver.id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
+                                    v.text("name", label, body_st(mut v, text))
+                                    v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                        v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                                        v.button_styled("install_${ver.id}", "INSTALL", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .InstallVersion { version: ver.clone(), mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
+                                    })
+                                })
+                            }
                         })
                     })
                 }
             })
-        }
-        if s.versions.len() > 0 {
-            v.col("versions", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
-                v.text("heading", "VERSIONS", head_st(mut v, text))
-                v.text("hint", "Pick one to install", sub_st(mut v, muted))
-                for ver in s.versions {
-                    let label: str = "v${ver.version} — ${ver.file_name} (${ver.file_size} bytes)"
-                    v.col("version_${ver.id}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
-                        v.text("name", label, body_st(mut v, text))
-                        v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            v.button_styled("install_${ver.id}", "INSTALL", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .InstallVersion { version: ver.clone(), mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
-                        })
+            // RIGHT: installed + status.
+            v.col("right", ui.Box { w: .Fixed { pt: 340.0 }, gap: 12.0 }, |mut v| {
+                v.col("installed", ui.Box { gap: 8.0, style: panel_st(mut v, panel, line) }, |mut v| {
+                    v.text("heading", "INSTALLED MODS", head_st(mut v, text))
+                    v.text("hint", "Folders found in mods/", sub_st(mut v, muted))
+                    if s.installed.len() == 0 {
+                        v.text("no_installed", "Nothing installed yet. Search and install a mod on the left.", sub_st(mut v, muted))
+                    }
+                    v.scroll("installed_scroll", ui.Box { h: .Fixed { pt: 200.0 }, gap: 8.0 }, |mut v| {
+                        for item in s.installed {
+                            v.col("installed_${item.folder}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
+                                v.text("name", item.name.clone(), body_st(mut v, text))
+                                v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                                    v.button_styled("uninstall_${item.folder}", "UNINSTALL", hud_button_st(mut v, danger_bg, danger, danger, false), .Uninstall { folder: item.folder.clone(), mod_id: 0 })
+                                })
+                            })
+                        }
+                    })
+                    v.row("actions", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+                        v.button_styled("refresh", "REFRESH INSTALLED", hud_button_st(mut v, panel3, text, line, false), .RefreshInstalled)
+                    })
+                })
+                if !s.status.is_empty() {
+                    v.col("status", ui.Box { gap: 4.0, style: panel_st(mut v, panel, line) }, |mut v| {
+                        v.text("heading", "STATUS", head_st(mut v, text))
+                        v.text("msg", s.status, body_st(mut v, muted))
+                    })
+                }
+                if s.watching {
+                    v.col("watch_hint", ui.Box { gap: 4.0, style: panel_st(mut v, warn_bg, warn) }, |mut v| {
+                        v.text("t", "WATCHING DOWNLOADS", sub_st(mut v, warn))
+                        v.text("d", "Download the file on Nexus. The manager will detect it and install it automatically.", sub_st(mut v, muted))
                     })
                 }
             })
-        }
-        v.col("installed", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
-            v.text("heading", "INSTALLED MODS", head_st(mut v, text))
-            v.text("hint", "Folders found in mods/", sub_st(mut v, muted))
-            if s.installed.len() == 0 {
-                v.text("no_installed", "Nothing installed yet. Search and install a mod above.", sub_st(mut v, muted))
-            }
-            for item in s.installed {
-                v.col("installed_${item.folder}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
-                    v.text("name", item.name.clone(), body_st(mut v, text))
-                    v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                        v.button_styled("uninstall_${item.folder}", "UNINSTALL", hud_button_st(mut v, col(0x3a1c18, 1.0), danger, danger), .Uninstall { folder: item.folder.clone(), mod_id: 0 })
-                    })
-                })
-            }
         })
-        v.row("actions", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
-            v.button_styled("launch", "LAUNCH DEFILADE", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .LaunchGame)
-            v.button_styled("refresh", "REFRESH INSTALLED", hud_button_st(mut v, bg_panel2, text, border), .RefreshInstalled)
-        })
-        if !s.status.is_empty() {
-            v.col("status", ui.Box { gap: 2.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
-                v.text("heading", "STATUS", head_st(mut v, text))
-                v.text("msg", s.status, body_st(mut v, muted))
-            })
-        }
     })
 }
 
@@ -417,6 +539,7 @@ priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Clien
                     s.status = "No watch folder: set one above (usually your Downloads folder)."
                     return
                 }
+                s.watching = true
                 s.watch_baseline = snapshot(dir)
                 s.watch_prev = s.watch_baseline.clone()
                 s.status = "Watching ${dir}. Download the file on Nexus and it will be installed automatically."
@@ -425,15 +548,17 @@ priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Clien
                 return
             }
             if attempts > 60 {
+                s.watching = false
                 s.status = "Still waiting: no new download appeared in the watch folder."
                 return
             }
             let dir = watch_folder(Config { api_key: "", game_root: "", watch_folder: s.watch_folder.clone() })
-            if dir.is_empty() { return }
+            if dir.is_empty() { s.watching = false; return }
             let now = snapshot(dir)
             for candidate in new_installable(s.watch_baseline, now) {
                 let prev = find_in_snapshot(s.watch_prev, candidate.name)
                 if stable(prev, .Some(candidate.clone())) {
+                    s.watching = false
                     s.status = "Found ${candidate.name} - installing ${mod_name}..."
                     cmds.after(std.time.millis(1), .WatchFound { path: std.path.join(dir, candidate.name), mod_id, mod_name: mod_name.clone() })
                     return
