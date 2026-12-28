@@ -1,3 +1,7 @@
 blood-*-windows-x86_64.zip
 rust/target/
 rust/Cargo.lock
+rust/target/
+rust/Cargo.lock
+rust/dm-app_pid.txt
+rust/dm-app_run.log
