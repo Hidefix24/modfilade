@@ -64,93 +64,150 @@ pub fn main() -> u8 {
     }
 }
 
+// Defilade-inspired tactical HUD: near-black ground, hairline-bordered
+// translucent panels, condensed uppercase labels, olive accent, red only
+// for danger. Colors are packed 0xRRGGBB via ui.Color.from_rgb.
+priv fn col(hex: u32, a: f32) -> ui.Color { ui.Color.from_rgb(hex, a) }
+
+priv fn panel_st(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain()
+        .with_bg(bg)
+        .with_border(1.0, border)
+        .with_pad(ui.Insets.all(12.0)))
+}
+
+priv fn head_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(color))
+}
+
+priv fn sub_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_REGULAR)).with_color(color))
+}
+
+priv fn body_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(12.5, ui.FACE_REGULAR)).with_color(color))
+}
+
+priv fn hud_button_st(mut v: ui.View<Msg>, bg: ui.Color, fg: ui.Color, border: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain()
+        .with_bg(bg)
+        .with_border(1.0, border)
+        .with_pad(ui.Insets.xy(10.0, 6.0))
+        .with_font(ui.Font.sized(12.0, ui.FACE_MEDIUM))
+        .with_color(fg))
+}
+
 priv fn draw(s: App, mut v: ui.View<Msg>) {
-    let th = ui.tokens.Theme.Dark
-    let root_st = v.style(ui.Style.plain().with_pad(ui.Insets.all(16.0)))
-    v.col("root", ui.Box { gap: 14.0, style: root_st }, |mut v| {
-        ui.kit.card_titled(mut v, "settings", "Connection", "Your key stays on this PC", .Default, th, |mut v| {
+    let bg_panel = col(0x17181c, 0.92)
+    let bg_panel2 = col(0x1f2126, 0.92)
+    let border = col(0x4a4e57, 1.0)
+    let border_hi = col(0x6b7079, 1.0)
+    let text = col(0xe8e6e1, 1.0)
+    let muted = col(0xa8a49c, 1.0)
+    let olive = col(0x9db05c, 1.0)
+    let olive_dim = col(0x6f8152, 1.0)
+    let warn = col(0xe0b93c, 1.0)
+    let danger = col(0xd84a3a, 1.0)
+    let root_st = v.style(ui.Style.plain().with_bg(col(0x0a0b0d, 1.0)).with_pad(ui.Insets.all(14.0)))
+    v.col("root", ui.Box { gap: 12.0, style: root_st }, |mut v| {
+        v.col("header", ui.Box { h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("title", "DEFILADE — MOD MANAGER", head_st(mut v, text))
+            v.text("subtitle", "Nexus Mods · search, download, install", sub_st(mut v, muted))
+        })
+        v.col("settings", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
+            v.text("heading", "CONNECTION", head_st(mut v, text))
             v.row("settings_row", ui.Box { h: .Hug, gap: 10.0 }, |mut v| {
                 v.field("api_key", "Nexus API key", s.api_key, ui.FieldSpec {}, |move value| .SetApiKey { value })
                 v.field("game_root", "Game folder", s.game_root, ui.FieldSpec {}, |move value| .SetGameRoot { value })
             })
             if s.api_key.is_empty() {
-                ui.kit.callout(mut v, "key_hint", .Warn, "No API key yet", "Search works without a key, but downloads need one. Get it free on Nexus under your account: API access.", th)
+                v.col("key_hint", ui.Box { gap: 2.0, style: panel_st(mut v, col(0x2a2410, 0.9), warn) }, |mut v| {
+                    v.text("t", "NO API KEY YET", sub_st(mut v, warn))
+                    v.text("d", "Search works without a key, but downloads need one. Get it free on Nexus under your account: API access.", sub_st(mut v, muted))
+                })
             }
         })
-        ui.kit.card_titled(mut v, "search", "Search mods", "Type at least 3 letters", .Default, th, |mut v| {
+        v.col("search", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
+            v.text("heading", "SEARCH MODS", head_st(mut v, text))
+            v.text("hint", "Type at least 3 letters", sub_st(mut v, muted))
             v.field("search", "Search mods (3+ letters)", s.search, ui.FieldSpec {}, |move value| .SearchTyped { value })
             if s.busy {
-                v.text("busy", "Working...", ui.StyleId.none())
+                v.text("busy", "SEARCHING NEXUS...", sub_st(mut v, olive))
             }
             if s.results.len() == 0 && s.search.len() >= 3u64 && !s.busy {
-                v.text("empty_results", "No results yet.", ui.StyleId.none())
+                v.text("empty_results", "No results yet.", sub_st(mut v, muted))
             }
-            v.scroll("results", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
-                for r in s.results {
-                    let label: str = "${r.name} (v${r.version}) - ${r.downloads} downloads"
-                    ui.kit.card_toned(mut v, "result_${r.game_scoped_id}", .Subtle, th, |mut v| {
-                        v.row("result_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.text("name", label, ui.StyleId.none())
-                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            ui.kit.button(mut v, "select_${r.game_scoped_id}", "Details", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, th, .SelectMod { id: parse_u64(r.game_scoped_id), name: r.name.clone() })
-                        })
+            for r in s.results {
+                let label: str = "${r.name}  (v${r.version}) — ${r.downloads} downloads"
+                v.col("result_${r.game_scoped_id}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
+                    v.text("name", label, body_st(mut v, text))
+                    v.text("meta", "by ${r.author.name} · ${r.category.name}", sub_st(mut v, muted))
+                    v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                        v.button_styled("select_${r.game_scoped_id}", "DETAILS", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .SelectMod { id: parse_u64(r.game_scoped_id), name: r.name.clone() })
                     })
-                }
-            })
+                })
+            }
         })
         if s.selected_mod_name != "" {
-            ui.kit.card_titled(mut v, "files", "Files for ${s.selected_mod_name}", "", .Default, th, |mut v| {
+            v.col("files", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
+                v.text("heading", "FILES — ${s.selected_mod_name}", head_st(mut v, text))
                 if s.files.len() == 0 {
-                    v.text("no_files", "Loading...", ui.StyleId.none())
+                    v.text("no_files", "Loading...", sub_st(mut v, muted))
                 }
                 for f in s.files {
-                    let label: str = "v${f.version} - ${f.file_name} (${f.file_size} bytes)"
-                    ui.kit.card_toned(mut v, "file_${f.id}", .Subtle, th, |mut v| {
-                        v.row("file_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.text("name", label, ui.StyleId.none())
+                    let label: str = "v${f.version} — ${f.file_name} (${f.file_size} bytes)"
+                    v.col("file_${f.id}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
+                        v.text("name", label, body_st(mut v, text))
+                        v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                             v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            ui.kit.button(mut v, "versions_${f.id}", "Versions", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, th, .SelectFile { id: f.id, name: f.file_name.clone() })
+                            v.button_styled("versions_${f.id}", "VERSIONS", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .SelectFile { id: f.id, name: f.file_name.clone() })
                         })
                     })
                 }
             })
         }
         if s.versions.len() > 0 {
-            ui.kit.card_titled(mut v, "versions", "Versions", "Pick one to install", .Default, th, |mut v| {
+            v.col("versions", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
+                v.text("heading", "VERSIONS", head_st(mut v, text))
+                v.text("hint", "Pick one to install", sub_st(mut v, muted))
                 for ver in s.versions {
-                    let label: str = "v${ver.version} - ${ver.file_name} (${ver.file_size} bytes)"
-                    ui.kit.card_toned(mut v, "version_${ver.id}", .Subtle, th, |mut v| {
-                        v.row("version_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.text("name", label, ui.StyleId.none())
+                    let label: str = "v${ver.version} — ${ver.file_name} (${ver.file_size} bytes)"
+                    v.col("version_${ver.id}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
+                        v.text("name", label, body_st(mut v, text))
+                        v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                             v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            ui.kit.button(mut v, "install_${ver.id}", "Install", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, th, .InstallVersion { version: ver.clone(), mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
+                            v.button_styled("install_${ver.id}", "INSTALL", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .InstallVersion { version: ver.clone(), mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
                         })
                     })
                 }
             })
         }
-        ui.kit.card_titled(mut v, "installed", "Installed mods", "Folders found in mods/", .Default, th, |mut v| {
+        v.col("installed", ui.Box { gap: 8.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
+            v.text("heading", "INSTALLED MODS", head_st(mut v, text))
+            v.text("hint", "Folders found in mods/", sub_st(mut v, muted))
             if s.installed.len() == 0 {
-                v.text("no_installed", "Nothing installed yet. Search and install a mod above.", ui.StyleId.none())
+                v.text("no_installed", "Nothing installed yet. Search and install a mod above.", sub_st(mut v, muted))
             }
-            v.scroll("installed_list", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
-                for item in s.installed {
-                    ui.kit.card_toned(mut v, "installed_${item.folder}", .Subtle, th, |mut v| {
-                        v.row("installed_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.text("name", item.name.clone(), ui.StyleId.none())
-                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
-                            ui.kit.button(mut v, "uninstall_${item.folder}", "Uninstall", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, th, .Uninstall { folder: item.folder.clone(), mod_id: 0 })
-                        })
+            for item in s.installed {
+                v.col("installed_${item.folder}", ui.Box { gap: 4.0, style: panel_st(mut v, bg_panel2, border_hi) }, |mut v| {
+                    v.text("name", item.name.clone(), body_st(mut v, text))
+                    v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                        v.button_styled("uninstall_${item.folder}", "UNINSTALL", hud_button_st(mut v, col(0x3a1c18, 1.0), danger, danger), .Uninstall { folder: item.folder.clone(), mod_id: 0 })
                     })
-                }
-            })
+                })
+            }
         })
         v.row("actions", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
-            ui.kit.button(mut v, "launch", "Launch Defilade", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, th, .LaunchGame)
-            ui.kit.button(mut v, "refresh", "Refresh installed", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, th, .RefreshInstalled)
+            v.button_styled("launch", "LAUNCH DEFILADE", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .LaunchGame)
+            v.button_styled("refresh", "REFRESH INSTALLED", hud_button_st(mut v, bg_panel2, text, border), .RefreshInstalled)
         })
         if !s.status.is_empty() {
-            ui.kit.callout(mut v, "status", .Info, "Status", s.status, th)
+            v.col("status", ui.Box { gap: 2.0, style: panel_st(mut v, bg_panel, border) }, |mut v| {
+                v.text("heading", "STATUS", head_st(mut v, text))
+                v.text("msg", s.status, body_st(mut v, muted))
+            })
         }
     })
 }
