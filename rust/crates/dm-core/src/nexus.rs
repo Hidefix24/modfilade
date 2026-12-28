@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{HeaderValue, CONTENT_TYPE};
+use reqwest::header::HeaderValue;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -44,95 +44,6 @@ pub fn describe_nexus(err: &NexusError) -> String {
         }
         NexusError::NoLink => "Nexus did not return a download link.".to_string(),
     }
-}
-
-// Shapes match the live API (verified 2026-12-28): every response wraps
-// payloads in `data`, ids are strings, nested `author`/`category` objects.
-// Unknown fields are ignored by the decoder.
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SearchAuthor {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SearchCategory {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SearchMod {
-    pub id: String,
-    pub game_scoped_id: String,
-    pub name: String,
-    pub summary: String,
-    pub version: String,
-    pub author: SearchAuthor,
-    pub category: SearchCategory,
-    pub endorsements: u64,
-    pub downloads: u64,
-    #[serde(default)]
-    pub game_scoped_id_int: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SearchData {
-    pub mods: Vec<SearchMod>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SearchResponse {
-    pub data: SearchData,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ModMainFileVersion {
-    pub id: String,
-    pub game_scoped_id: String,
-    pub is_primary: bool,
-    pub supports_mod_managers: bool,
-    pub count: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ModStats {
-    pub downloads: u64,
-    pub endorsements: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ModDetailData {
-    pub id: String,
-    pub game_scoped_id: String,
-    pub name: String,
-    pub version: String,
-    pub author: String,
-    pub stats: ModStats,
-    pub main_file_version: ModMainFileVersion,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ModDetailResponse {
-    pub data: ModDetailData,
-}
-
-/// One downloadable version of a mod file. `game_scoped_id` is the id used
-/// by the download-link endpoint; it is the version's id, not the mod's or file's.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ModFileVersion {
-    pub id: u64,
-    pub game_scoped_id: u64,
-    pub version: String,
-    pub file_name: String,
-    pub file_size: u64,
-    pub is_primary: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ModFileVersionsResponse {
-    pub versions: Vec<ModFileVersion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -199,41 +110,23 @@ fn send_json<T: DeserializeOwned>(req: RequestBuilder) -> Result<T, NexusError> 
     })
 }
 
-/// `POST /mods/search` with only a query. The live API rejects extra
-/// fields (422); the game filter is applied client-side on `game_id`.
-/// Works without an API key; the key is attached when one is known.
-pub fn search(query: &str, api_key: &str) -> Result<Vec<SearchMod>, NexusError> {
-    let body = serde_json::json!({ "query": query }).to_string();
-    let req = client()?
-        .post(format!("{NEXUS_BASE}/mods/search"))
-        .header(CONTENT_TYPE, "application/json")
-        .body(body);
-    let parsed: SearchResponse = send_json(with_key(req, api_key)?)?;
-    Ok(parsed.data.mods)
-}
-
-/// `GET /games/{domain}/mods/{game_scoped_id}` — mod details, including
-/// the primary file version (the download target).
-pub fn mod_detail(game_scoped_id: u64, api_key: &str) -> Result<ModDetailData, NexusError> {
-    let url = format!("{NEXUS_BASE}/games/{GAME_DOMAIN}/mods/{game_scoped_id}");
-    let parsed: ModDetailResponse = send_json(get(&url, api_key)?)?;
-    Ok(parsed.data)
-}
-
-/// `GET /mod-files/{file_id}/versions` — downloadable versions of one file.
-pub fn file_versions(file_id: u64, api_key: &str) -> Result<Vec<ModFileVersion>, NexusError> {
-    let url = format!("{NEXUS_BASE}/mod-files/{file_id}/versions");
-    let parsed: ModFileVersionsResponse = send_json(get(&url, api_key)?)?;
-    Ok(parsed.versions)
-}
-
 /// `GET /games/{domain}/mod-file-versions/{game_scoped_id}/download-link`.
 /// Uses the *version's* game_scoped_id. A 403 here means the account must
 /// download from the website; the UI offers manual import instead.
 pub fn download_link(game_scoped_id: u64, api_key: &str) -> Result<String, NexusError> {
     let url =
         format!("{NEXUS_BASE}/games/{GAME_DOMAIN}/mod-file-versions/{game_scoped_id}/download-link");
-    let parsed: DownloadLinksResponse = send_json(get(&url, api_key)?)?;
+    parse_links(send_json(get(&url, api_key)?)?)
+}
+
+/// Other v3 endpoints wrap their payload in `data`: accept both shapes.
+fn parse_links(mut body: serde_json::Value) -> Result<String, NexusError> {
+    if body.get("data").is_some() {
+        body = body["data"].take();
+    }
+    let parsed = serde_json::from_value(body).map_err(|e| NexusError::Decode {
+        detail: e.to_string(),
+    })?;
     link_from(parsed)
 }
 
@@ -294,73 +187,6 @@ fn stream_to_file(mut resp: Response, dest: &Path) -> Result<u64, NexusError> {
 mod tests {
     use super::*;
 
-    const SEARCH_JSON: &str = r##"{
-      "data": {
-        "mods": [
-          {
-            "id": "12345",
-            "game_scoped_id": "67890",
-            "name": "DefiladeSE",
-            "summary": "Script extender for Defilade.",
-            "version": "1.2.3",
-            "author": { "id": "77", "name": "someone", "avatar": "https://example.invalid/a.png" },
-            "category": { "id": "9", "name": "Utilities", "color": "#ffffff" },
-            "endorsements": 42,
-            "downloads": 1000,
-            "extra_field": { "nested": true }
-          }
-        ],
-        "total_count": 1,
-        "facets": []
-      },
-      "meta": { "version": "v3" }
-    }"##;
-
-    const DETAIL_JSON: &str = r#"{
-      "data": {
-        "id": "12345",
-        "game_scoped_id": "67890",
-        "name": "DefiladeSE",
-        "version": "1.2.3",
-        "author": "someone",
-        "status": "published",
-        "stats": { "downloads": 1000, "endorsements": 42, "views": 5 },
-        "main_file_version": {
-          "id": "111",
-          "game_scoped_id": "222",
-          "is_primary": true,
-          "supports_mod_managers": true,
-          "count": 0,
-          "file_name": "DefiladeSE.zip"
-        },
-        "unknown": null
-      },
-      "meta": {}
-    }"#;
-
-    const VERSIONS_JSON: &str = r#"{
-      "versions": [
-        {
-          "id": 111,
-          "game_scoped_id": 222,
-          "version": "1.2.3",
-          "file_name": "DefiladeSE.zip",
-          "file_size": 1048576,
-          "is_primary": true,
-          "extra": 1
-        },
-        {
-          "id": 112,
-          "game_scoped_id": 223,
-          "version": "1.2.2",
-          "file_name": "DefiladeSE-old.zip",
-          "file_size": 900000,
-          "is_primary": false
-        }
-      ],
-      "file_id": 333
-    }"#;
-
     const LINKS_JSON: &str = r#"{
       "links": [
         {
@@ -373,91 +199,6 @@ mod tests {
     }"#;
 
     #[test]
-    fn search_response_decodes() {
-        let parsed: SearchResponse = serde_json::from_str(SEARCH_JSON).unwrap();
-        assert_eq!(parsed.data.mods.len(), 1);
-        let m = &parsed.data.mods[0];
-        assert_eq!(m.id, "12345");
-        assert_eq!(m.game_scoped_id, "67890");
-        assert_eq!(m.name, "DefiladeSE");
-        assert_eq!(m.summary, "Script extender for Defilade.");
-        assert_eq!(m.version, "1.2.3");
-        assert_eq!(
-            m.author,
-            SearchAuthor {
-                id: "77".to_string(),
-                name: "someone".to_string()
-            }
-        );
-        assert_eq!(
-            m.category,
-            SearchCategory {
-                id: "9".to_string(),
-                name: "Utilities".to_string()
-            }
-        );
-        assert_eq!(m.endorsements, 42);
-        assert_eq!(m.downloads, 1000);
-        assert_eq!(m.game_scoped_id_int, 0);
-    }
-
-    #[test]
-    fn mod_detail_response_decodes() {
-        let parsed: ModDetailResponse = serde_json::from_str(DETAIL_JSON).unwrap();
-        let d = parsed.data;
-        assert_eq!(d.id, "12345");
-        assert_eq!(d.game_scoped_id, "67890");
-        assert_eq!(d.name, "DefiladeSE");
-        assert_eq!(d.version, "1.2.3");
-        assert_eq!(d.author, "someone");
-        assert_eq!(
-            d.stats,
-            ModStats {
-                downloads: 1000,
-                endorsements: 42
-            }
-        );
-        assert_eq!(
-            d.main_file_version,
-            ModMainFileVersion {
-                id: "111".to_string(),
-                game_scoped_id: "222".to_string(),
-                is_primary: true,
-                supports_mod_managers: true,
-                count: 0,
-            }
-        );
-    }
-
-    #[test]
-    fn file_versions_response_decodes() {
-        let parsed: ModFileVersionsResponse = serde_json::from_str(VERSIONS_JSON).unwrap();
-        assert_eq!(parsed.versions.len(), 2);
-        assert_eq!(
-            parsed.versions[0],
-            ModFileVersion {
-                id: 111,
-                game_scoped_id: 222,
-                version: "1.2.3".to_string(),
-                file_name: "DefiladeSE.zip".to_string(),
-                file_size: 1048576,
-                is_primary: true,
-            }
-        );
-        assert_eq!(
-            parsed.versions[1],
-            ModFileVersion {
-                id: 112,
-                game_scoped_id: 223,
-                version: "1.2.2".to_string(),
-                file_name: "DefiladeSE-old.zip".to_string(),
-                file_size: 900000,
-                is_primary: false,
-            }
-        );
-    }
-
-    #[test]
     fn download_links_response_decodes_and_picks_first_link() {
         let parsed: DownloadLinksResponse = serde_json::from_str(LINKS_JSON).unwrap();
         assert_eq!(parsed.links.len(), 1);
@@ -467,6 +208,9 @@ mod tests {
             link_from(parsed).unwrap(),
             "https://example.invalid/dl/DefiladeSE.zip"
         );
+        let bare: serde_json::Value = serde_json::from_str(LINKS_JSON).unwrap();
+        let wrapped = serde_json::json!({ "data": bare.clone() });
+        assert_eq!(parse_links(wrapped), parse_links(bare));
         assert_eq!(
             link_from(DownloadLinksResponse { links: vec![] }),
             Err(NexusError::NoLink)

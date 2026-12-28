@@ -11,6 +11,8 @@ pub struct Config {
     pub api_key: String,
     pub game_root: String,
     pub watch_folder: String,
+    /// Freeze the animated battlefield and transitions.
+    pub still: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

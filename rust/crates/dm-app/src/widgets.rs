@@ -1,233 +1,447 @@
+//! Defilade HUD pieces: clipped-corner picture tiles, plates, tabs, buttons.
+
+use std::sync::Arc;
+
+use eframe::egui::epaint::{Mesh, PathShape, StrokeKind};
+use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    self, pos2, vec2, Button, Color32, CornerRadius, FontFamily, FontId, Frame, LayerId, Margin,
-    Response, RichText, Sense, Stroke, TextEdit, Ui,
+    lerp, pos2, vec2, Color32, CornerRadius, Frame, Galley, Margin, Painter, Pos2, Rect, Response,
+    Rgba, RichText, Sense, Shape, Stroke, TextEdit, TextureHandle, Ui, WidgetInfo, Role,
 };
-use eframe::egui::style::WidgetVisuals;
 
-use crate::theme::{self, HEADING_HEIGHT, SPACE_2, SPACE_3};
+use crate::theme::{self, Face, RADIUS};
 
-const SWEEP_PERIOD: f64 = 12.0;
-const GRID_STEP: f32 = 32.0;
-const GRID_INK: Color32 = Color32::from_rgba_unmultiplied_const(0x9d, 0xb0, 0x5c, 28);
-const TICK_INK: Color32 = Color32::from_rgba_unmultiplied_const(0x6f, 0x81, 0x52, 230);
-const SWEEP_INK: Color32 = Color32::from_rgba_unmultiplied_const(0x9d, 0xb0, 0x5c, 217);
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    Color32::from(lerp(Rgba::from(a)..=Rgba::from(b), t))
+}
 
-pub fn panel(ui: &mut Ui, heading: &str, body: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0, theme::LINE))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(Margin::same(SPACE_3 as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(heading.to_uppercase())
-                    .font(FontId::new(13.0, FontFamily::Proportional))
-                    .strong()
-                    .extra_letter_spacing(0.8)
-                    .color(theme::TEXT),
-            );
-            ui.add_space(SPACE_2);
-            body(ui);
+pub struct Text<'a> {
+    pub s: &'a str,
+    pub face: Face,
+    pub size: f32,
+    pub color: Color32,
+    pub track: f32,
+    pub width: f32,
+    pub rows: usize,
+}
+
+/// One line of text; adjust the fields that differ.
+pub fn text(s: &str, face: Face, size: f32, color: Color32) -> Text<'_> {
+    Text {
+        s,
+        face,
+        size,
+        color,
+        track: 0.0,
+        width: f32::INFINITY,
+        rows: 1,
+    }
+}
+
+impl Text<'_> {
+    pub fn track(mut self, track: f32) -> Self {
+        self.track = track;
+        self
+    }
+
+    pub fn fit(mut self, width: f32, rows: usize) -> Self {
+        self.width = width.max(1.0);
+        self.rows = rows;
+        self
+    }
+
+    pub fn galley(&self, painter: &Painter) -> Arc<Galley> {
+        let mut job = LayoutJob::single_section(
+            self.s.to_string(),
+            TextFormat {
+                font_id: self.face.at(self.size),
+                color: self.color,
+                extra_letter_spacing: self.track,
+                line_height: Some((self.size * 1.3).round()),
+                ..Default::default()
+            },
+        );
+        job.wrap = TextWrapping {
+            max_width: self.width,
+            max_rows: self.rows,
+            ..Default::default()
+        };
+        painter.layout_job(job)
+    }
+
+    /// Paint with the top-left corner at `pos`; returns the painted size.
+    pub fn at(&self, painter: &Painter, pos: Pos2) -> Rect {
+        let galley = self.galley(painter);
+        let rect = Rect::from_min_size(pos, galley.size());
+        painter.galley(pos, galley, self.color);
+        rect
+    }
+
+    /// Paint vertically centred on `y`, starting at `x`.
+    pub fn mid(&self, painter: &Painter, x: f32, y: f32) -> Rect {
+        let h = self.galley(painter).size().y;
+        self.at(painter, pos2(x, y - h / 2.0))
+    }
+
+    /// Add to a flowing layout.
+    pub fn show(&self, ui: &mut Ui) -> Response {
+        let galley = self.galley(ui.painter());
+        let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        response.widget_info(|| WidgetInfo::labeled(Role::Label, true, self.s));
+        ui.painter().galley(rect.min, galley, self.color);
+        response
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    None,
+    Play,
+    Search,
+    Download,
+    Close,
+    Check,
+    Folder,
+    External,
+}
+
+pub fn icon(painter: &Painter, kind: Icon, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.8, color);
+    let p = |x: f32, y: f32| pos2(c.x + x, c.y + y);
+    let line = |pts: Vec<Pos2>| {
+        painter.add(Shape::line(pts, s));
+    };
+    match kind {
+        Icon::None => {}
+        Icon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![p(-4.0, -6.0), p(6.5, 0.0), p(-4.0, 6.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-1.5, -1.5), 5.0, s);
+            line(vec![p(2.2, 2.2), p(6.5, 6.5)]);
+        }
+        Icon::Download => {
+            line(vec![p(0.0, -6.5), p(0.0, 2.5)]);
+            line(vec![p(-4.0, -1.5), p(0.0, 2.5), p(4.0, -1.5)]);
+            line(vec![p(-6.0, 6.0), p(6.0, 6.0)]);
+        }
+        Icon::Close => {
+            line(vec![p(-5.0, -5.0), p(5.0, 5.0)]);
+            line(vec![p(5.0, -5.0), p(-5.0, 5.0)]);
+        }
+        Icon::Check => line(vec![p(-5.0, 0.0), p(-1.5, 4.0), p(5.5, -4.5)]),
+        Icon::Folder => {
+            painter.add(Shape::closed_line(
+                vec![
+                    p(-6.5, -5.0),
+                    p(-1.5, -5.0),
+                    p(0.5, -2.5),
+                    p(6.5, -2.5),
+                    p(6.5, 5.5),
+                    p(-6.5, 5.5),
+                ],
+                s,
+            ));
+        }
+        Icon::External => {
+            line(vec![p(-1.0, -4.0), p(-5.5, -4.0), p(-5.5, 5.5), p(4.0, 5.5), p(4.0, 1.0)]);
+            line(vec![p(-1.0, 1.0), p(6.0, -6.0)]);
+            line(vec![p(1.5, -6.0), p(6.0, -6.0), p(6.0, -1.5)]);
+        }
+    }
+}
+
+/// The HUD's objective marker, used for every status.
+pub fn diamond(painter: &Painter, c: Pos2, r: f32, color: Color32, filled: bool) {
+    let pts = vec![
+        pos2(c.x, c.y - r),
+        pos2(c.x + r, c.y),
+        pos2(c.x, c.y + r),
+        pos2(c.x - r, c.y),
+    ];
+    let fill = if filled { color } else { Color32::TRANSPARENT };
+    painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.5, color)));
+}
+
+/// Outline of a tile whose top-right corner is cut, as in the build menu.
+fn clipped(rect: Rect, cut: f32) -> Vec<Pos2> {
+    vec![
+        rect.left_top(),
+        pos2(rect.right() - cut, rect.top()),
+        pos2(rect.right(), rect.top() + cut),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ]
+}
+
+pub fn plate(painter: &Painter, rect: Rect, cut: f32, fill: Color32, stroke: Stroke) {
+    painter.add(PathShape::convex_polygon(clipped(rect, cut), fill, stroke));
+}
+
+/// Picture cropped to fill `rect`, top-right corner cut. `zoom` > 1 pushes in.
+pub fn picture(
+    painter: &Painter,
+    texture: &TextureHandle,
+    rect: Rect,
+    cut: f32,
+    zoom: f32,
+    tint: Color32,
+) {
+    let size = texture.resolution_vec2();
+    let scale = (rect.width() / size.x).max(rect.height() / size.y) * zoom;
+    let uv = vec2(
+        rect.width() / (size.x * scale),
+        rect.height() / (size.y * scale),
+    );
+    let origin = pos2(0.5 - uv.x / 2.0, 0.5 - uv.y / 2.0);
+    let mut mesh = Mesh::with_texture(texture.id());
+    for p in clipped(rect, cut) {
+        let rel = (p - rect.min) / rect.size();
+        mesh.vertices.push(eframe::egui::epaint::Vertex {
+            pos: p,
+            uv: origin + rel * uv,
+            color: tint,
         });
+    }
+    for i in 1..4 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
-struct ButtonPalette {
-    base: (Color32, Color32, Color32),
-    hover: (Color32, Color32, Color32),
-    pressed: (Color32, Color32, Color32),
+/// Vertical fade between two colours.
+pub fn fade(painter: &Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = Mesh::default();
+    for (p, c) in [
+        (rect.left_top(), top),
+        (rect.right_top(), top),
+        (rect.right_bottom(), bottom),
+        (rect.left_bottom(), bottom),
+    ] {
+        mesh.colored_vertex(p, c);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
 }
 
-fn paint_widget(w: &mut WidgetVisuals, (bg, fg, border): (Color32, Color32, Color32)) {
-    w.bg_fill = bg;
-    w.weak_bg_fill = bg;
-    w.fg_stroke = Stroke::new(1.0, fg);
-    w.bg_stroke = Stroke::new(1.0, border);
-    w.corner_radius = CornerRadius::same(3);
-    w.expansion = 0.0;
+pub fn hover(ui: &Ui, response: &Response) -> f32 {
+    let on = response.hovered() || response.has_focus();
+    ui.ctx()
+        .animate_bool_with_time(response.id.with("hover"), on, 0.14)
 }
 
-fn styled_button(ui: &mut Ui, label: &str, palette: ButtonPalette) -> Response {
+/// Keyboard focus is always visible.
+pub fn focus_ring(painter: &Painter, response: &Response, rect: Rect) {
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(RADIUS + 2),
+            Stroke::new(2.0, theme::GOLD_HIGH),
+            StrokeKind::Middle,
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Primary,
+    Plain,
+    Danger,
+}
+
+pub struct Btn<'a> {
+    pub label: &'a str,
+    pub kind: Kind,
+    pub icon: Icon,
+    pub height: f32,
+    pub min_width: f32,
+}
+
+pub fn btn(label: &str, kind: Kind) -> Btn<'_> {
+    Btn {
+        label,
+        kind,
+        icon: Icon::None,
+        height: 36.0,
+        min_width: 0.0,
+    }
+}
+
+impl Btn<'_> {
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    pub fn size(mut self, min_width: f32, height: f32) -> Self {
+        self.min_width = min_width;
+        self.height = height;
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui) -> Response {
+        let size = if self.height > 44.0 { 17.0 } else { 14.0 };
+        let label = text(self.label, Face::Semi, size, theme::TEXT).track(0.4);
+        let text_w = label.galley(ui.painter()).size().x;
+        let icon_w = if self.icon == Icon::None { 0.0 } else { 24.0 };
+        let width = (text_w + icon_w + 30.0).max(self.min_width);
+        let (rect, response) = ui.allocate_exact_size(vec2(width, self.height), Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, ui.is_enabled(), self.label)
+        });
+        let h = hover(ui, &response);
+        let (fill, line, ink) = match self.kind {
+            Kind::Primary => (
+                mix(theme::GOLD, theme::GOLD_HIGH, h),
+                mix(theme::GOLD, theme::GOLD_HIGH, h),
+                theme::INK,
+            ),
+            Kind::Plain => (
+                mix(theme::PLATE, theme::PLATE_HIGH, h),
+                mix(theme::LINE, theme::LINE_HIGH, h),
+                theme::TEXT,
+            ),
+            Kind::Danger => (
+                mix(theme::PLATE, theme::RED, h),
+                mix(theme::LINE, theme::RED, h),
+                mix(theme::RED, theme::INK, h),
+            ),
+        };
+        let rect = if response.is_pointer_button_down_on() {
+            rect.shrink(1.0)
+        } else {
+            rect
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS),
+            fill,
+            Stroke::new(1.0, line),
+            StrokeKind::Inside,
+        );
+        let x = rect.center().x - (text_w + icon_w) / 2.0;
+        icon(painter, self.icon, pos2(x + 7.0, rect.center().y), ink);
+        Text { color: ink, ..label }.mid(painter, x + icon_w, rect.center().y);
+        focus_ring(painter, &response, rect);
+        response
+    }
+}
+
+/// HUD tab: boxed, with the white underline on the open one.
+pub fn tab(ui: &mut Ui, label: &str, count: Option<usize>, open: bool) -> Response {
+    let name = text(label, Face::Semi, 15.0, theme::TEXT).track(0.3);
+    let count = count.map(|n| n.to_string());
+    let name_w = name.galley(ui.painter()).size().x;
+    let count_w = count.as_deref().map_or(0.0, |c| {
+        8.0 + text(c, Face::Medium, 14.0, theme::MUTED)
+            .galley(ui.painter())
+            .size()
+            .x
+    });
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(name_w + count_w + 32.0, 40.0), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, label));
+    let h = hover(ui, &response);
+    let on = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("open"), open, 0.2);
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(RADIUS),
+        mix(theme::PLATE, theme::PLATE_HIGH, h.max(on)),
+        Stroke::new(1.0, mix(theme::LINE, theme::LINE_HIGH, h.max(on))),
+        StrokeKind::Inside,
+    );
+    let color = mix(theme::MUTED, theme::TEXT, h.max(on));
+    Text { color, ..name }.mid(painter, rect.left() + 16.0, rect.center().y);
+    if let Some(c) = &count {
+        text(c, Face::Medium, 14.0, theme::DIM).mid(
+            painter,
+            rect.left() + 24.0 + name_w,
+            rect.center().y,
+        );
+    }
+    let half = (rect.width() / 2.0 - 12.0) * on;
+    painter.line_segment(
+        [
+            pos2(rect.center().x - half, rect.bottom() - 2.0),
+            pos2(rect.center().x + half, rect.bottom() - 2.0),
+        ],
+        Stroke::new(2.5 * on, theme::TEXT),
+    );
+    focus_ring(painter, &response, rect);
+    response
+}
+
+/// Filter or sort choice: plain text that turns gold and boxed when active.
+pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let t = text(label, Face::Medium, 14.0, theme::TEXT);
+    let w = t.galley(ui.painter()).size().x;
+    let (rect, response) = ui.allocate_exact_size(vec2(w + 22.0, 30.0), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, label));
+    let h = hover(ui, &response);
+    let color = if on {
+        theme::GOLD
+    } else {
+        mix(theme::MUTED, theme::TEXT, h)
+    };
+    let line = if on {
+        theme::GOLD
+    } else {
+        mix(Color32::TRANSPARENT, theme::LINE_HIGH, h)
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(RADIUS),
+        Stroke::new(1.0, line),
+        StrokeKind::Inside,
+    );
+    Text { color, ..t }.mid(ui.painter(), rect.left() + 11.0, rect.center().y);
+    focus_ring(ui.painter(), &response, rect);
+    response
+}
+
+pub fn field(ui: &mut Ui, hint: &str, value: &mut String, width: f32, secret: bool) -> Response {
     ui.scope(|ui| {
-        let widgets = &mut ui.visuals_mut().widgets;
-        paint_widget(&mut widgets.inactive, palette.base);
-        paint_widget(&mut widgets.hovered, palette.hover);
-        paint_widget(&mut widgets.active, palette.pressed);
-        paint_widget(&mut widgets.open, palette.base);
-        ui.add(
-            Button::new(
-                RichText::new(label)
-                    .font(FontId::new(12.0, FontFamily::Proportional))
-                    .color(palette.base.1),
-            )
-            .min_size(vec2(0.0, 28.0)),
-        )
+        // The frame is painted here so that it can react to focus.
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
+        let slot = ui.painter().add(Shape::Noop);
+        let response = ui.put(
+            rect,
+            TextEdit::singleline(value)
+                .password(secret)
+                .hint_text(RichText::new(hint).font(Face::Body.at(15.0)).color(theme::DIM))
+                .font(Face::Medium.at(15.0))
+                .text_color(theme::TEXT)
+                .desired_width(width)
+                .align(eframe::egui::Align2::LEFT_CENTER)
+                .frame(Frame::new().inner_margin(Margin::symmetric(12, 9))),
+        );
+        let line = if response.has_focus() {
+            theme::GOLD
+        } else if response.hovered() {
+            theme::LINE_HIGH
+        } else {
+            theme::LINE
+        };
+        ui.painter().set(
+            slot,
+            Shape::Rect(eframe::egui::epaint::RectShape::new(
+                rect,
+                CornerRadius::same(RADIUS),
+                theme::PLATE,
+                Stroke::new(1.0, line),
+                StrokeKind::Inside,
+            )),
+        );
+        response
     })
     .inner
-}
-
-pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
-    styled_button(
-        ui,
-        label,
-        ButtonPalette {
-            base: (theme::OLIVE_BG, theme::OLIVE, theme::OLIVE_DIM),
-            hover: (
-                Color32::from_rgb(0x3d, 0x4d, 0x28),
-                theme::OLIVE,
-                theme::OLIVE,
-            ),
-            pressed: (
-                Color32::from_rgb(0x24, 0x30, 0x16),
-                theme::OLIVE,
-                theme::OLIVE_DIM,
-            ),
-        },
-    )
-}
-
-pub fn neutral_button(ui: &mut Ui, label: &str) -> Response {
-    styled_button(
-        ui,
-        label,
-        ButtonPalette {
-            base: (theme::PANEL_HIGH, theme::TEXT, theme::LINE),
-            hover: (theme::PANEL_HIGH, theme::TEXT, theme::LINE_MUTED),
-            pressed: (
-                Color32::from_rgb(0x16, 0x17, 0x1a),
-                theme::TEXT,
-                theme::LINE,
-            ),
-        },
-    )
-}
-
-pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    styled_button(
-        ui,
-        label,
-        ButtonPalette {
-            base: (theme::DANGER_BG, theme::DANGER, theme::DANGER),
-            hover: (
-                Color32::from_rgb(0x4d, 0x24, 0x1f),
-                theme::DANGER,
-                theme::DANGER,
-            ),
-            pressed: (
-                Color32::from_rgb(0x2b, 0x14, 0x11),
-                theme::DANGER,
-                theme::DANGER,
-            ),
-        },
-    )
-}
-
-pub fn text_field(ui: &mut Ui, label: &str, value: &mut String) -> Response {
-    ui.add(
-        TextEdit::singleline(value)
-            .hint_text(RichText::new(label).color(theme::LINE_MUTED))
-            .font(FontId::new(12.5, FontFamily::Proportional))
-            .text_color(theme::TEXT)
-            .desired_width(f32::INFINITY)
-            .frame(
-                Frame::new()
-                    .fill(theme::GROUND)
-                    .stroke(Stroke::new(1.0, theme::LINE))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(Margin::symmetric(8, 6)),
-            ),
-    )
-}
-
-fn sweep_x(rect: egui::Rect, time: f64) -> f32 {
-    let phase = (time.rem_euclid(SWEEP_PERIOD)) / SWEEP_PERIOD;
-    rect.left() + phase as f32 * rect.width()
-}
-
-pub fn backdrop(ui: &mut Ui) {
-    let ctx = ui.ctx().clone();
-    let rect = ctx.content_rect();
-    let time = ui.input(|i| i.time);
-    let painter = ctx.layer_painter(LayerId::background());
-
-    painter.rect_filled(rect, 0.0, theme::GROUND);
-
-    let mut x = rect.left();
-    while x <= rect.right() {
-        painter.line_segment(
-            [pos2(x, rect.top()), pos2(x, rect.bottom())],
-            Stroke::new(1.0, GRID_INK),
-        );
-        x += GRID_STEP;
-    }
-    let mut y = rect.top();
-    while y <= rect.bottom() {
-        painter.line_segment(
-            [pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(1.0, GRID_INK),
-        );
-        y += GRID_STEP;
-    }
-
-    let sx = sweep_x(rect, time);
-    painter.line_segment(
-        [pos2(sx, rect.top()), pos2(sx, rect.bottom())],
-        Stroke::new(1.0, SWEEP_INK),
-    );
-
-    // Command-table corner ticks.
-    let tick = Stroke::new(1.0, TICK_INK);
-    let (inset, len) = (12.0, 30.0);
-    let (l, r, t, b) = (
-        rect.left() + inset,
-        rect.right() - inset,
-        rect.top() + inset,
-        rect.bottom() - inset,
-    );
-    for (corner, dx, dy) in [
-        (pos2(l, t), 1.0, 1.0),
-        (pos2(r, t), -1.0, 1.0),
-        (pos2(l, b), 1.0, -1.0),
-        (pos2(r, b), -1.0, -1.0),
-    ] {
-        painter.line_segment([corner, pos2(corner.x + dx * len, corner.y)], tick);
-        painter.line_segment([corner, pos2(corner.x, corner.y + dy * len)], tick);
-    }
-
-    ctx.request_repaint();
-}
-
-pub fn header_sweep(ui: &mut Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, HEADING_HEIGHT), Sense::hover());
-    let time = ui.input(|i| i.time);
-    let painter = ui.painter();
-
-    let ink = Color32::from_rgba_unmultiplied_const(0x2e, 0x3a, 0x1e, 230);
-    let mut gx = rect.left();
-    while gx <= rect.right() {
-        painter.line_segment(
-            [pos2(gx, rect.top()), pos2(gx, rect.bottom())],
-            Stroke::new(1.0, ink),
-        );
-        gx += GRID_STEP;
-    }
-    painter.line_segment(
-        [pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)],
-        Stroke::new(1.0, ink),
-    );
-    let sx = sweep_x(rect, time);
-    painter.line_segment(
-        [pos2(sx, rect.top()), pos2(sx, rect.bottom())],
-        Stroke::new(1.0, SWEEP_INK),
-    );
-    ui.ctx().request_repaint();
-}
-
-pub fn fade_in(ui: &mut Ui, key: &str, body: impl FnOnce(&mut Ui)) {
-    let id = ui.scope_id().with(key);
-    let alpha = ui.ctx().animate_bool_with_time(id, true, 0.25);
-    ui.scope(|ui| {
-        ui.set_opacity(alpha);
-        body(ui);
-    });
 }

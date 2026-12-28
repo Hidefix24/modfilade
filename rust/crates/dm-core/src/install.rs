@@ -134,6 +134,29 @@ pub fn standard_dest(game_root: impl AsRef<Path>, folder: &str) -> PathBuf {
     game_root.as_ref().join("mods").join(folder)
 }
 
+/// Folders under `<game>/mods`, with the display name from `mod.json` when
+/// the mod ships one, else the folder name. Sorted by folder.
+pub fn list_installed(game_root: impl AsRef<Path>) -> Vec<(String, String)> {
+    let Ok(listing) = fs::read_dir(game_root.as_ref().join("mods")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = listing
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| {
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            let name = fs::read_to_string(entry.path().join("mod.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|json| Some(json.get("name")?.as_str()?.to_string()))
+                .unwrap_or_else(|| folder.clone());
+            (folder, name)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// The destination for a game-root entry: `<game>/<entry>`; the DLL is
 /// handled specially by the caller before extraction.
 pub fn game_root_dest(game_root: impl AsRef<Path>, entry: &str) -> PathBuf {

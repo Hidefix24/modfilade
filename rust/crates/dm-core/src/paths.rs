@@ -1,9 +1,10 @@
 //! Game-folder discovery for Defilade: Steam library scan plus manual override.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const GAME_DOMAIN: &str = "defilade";
 pub const GAME_ID: &str = "11349";
+pub const STEAM_APP_ID: &str = "5246700";
 
 /// Whether `path` looks like a Defilade install (contains Defilade.exe).
 pub fn is_game_root(path: &str) -> bool {
@@ -79,6 +80,24 @@ pub fn discover_game_roots() -> Vec<String> {
         }
     }
     out
+}
+
+/// A picture Steam already keeps on this PC for Defilade (`library_hero.jpg`,
+/// `logo.png`). Read in place, so no game art ships with the manager.
+pub fn steam_art(file_name: &str) -> Option<PathBuf> {
+    let pf = std::env::var("ProgramFiles(x86)").ok()?;
+    let root = Path::new(&pf)
+        .join("Steam/appcache/librarycache")
+        .join(STEAM_APP_ID);
+    let direct = root.join(file_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join(file_name))
+        .find(|path| path.is_file())
 }
 
 #[cfg(test)]

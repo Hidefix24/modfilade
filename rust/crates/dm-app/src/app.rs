@@ -1,136 +1,148 @@
-use std::path::Path;
+//! State and actions. Drawing lives in `views.rs`.
+
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dm_core::catalog::{self, CatalogFile, CatalogMod};
 use dm_core::install::{self, DEFILADE_SE_FOLDER};
 use dm_core::launch::{launch_game, open_url};
-use dm_core::nexus::{self, describe_nexus, ModFileVersion, NexusError, SearchMod};
+use dm_core::nexus::{self, describe_nexus, NexusError};
 use dm_core::paths;
-use dm_core::store::{self, Config, RegistryEntry};
+use dm_core::store::{self, Config, Registry, RegistryEntry};
 use dm_core::watch::{self, WatchFile};
 use eframe::egui;
 
-use crate::{theme, widgets};
+use crate::images::Images;
 
-#[derive(Clone, Debug)]
-pub struct InstalledItem {
-    pub name: String,
-    pub folder: String,
+/// Nexus id of DefiladeSE, which most mods need.
+pub const DEFILADE_SE_ID: u64 = 3;
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// Large mods weigh over 1 GB: wait up to 30 minutes for the browser.
+const WATCH_LIMIT: u32 = 900;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tab {
+    Catalogue,
+    Installed,
+    Settings,
 }
 
-enum Event {
-    Search {
-        generation: u64,
-        query: String,
-        result: Result<Vec<SearchMod>, NexusError>,
-    },
-    Detail {
-        mod_id: u64,
-        name: String,
-        result: Result<nexus::ModDetailData, NexusError>,
-    },
-    Versions {
-        file_id: u64,
-        name: String,
-        result: Result<Vec<ModFileVersion>, NexusError>,
-    },
-    Install {
-        status: String,
-    },
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sort {
+    Popular,
+    New,
+    Updated,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Tone {
+    Idle,
+    Working,
+    Good,
+    Bad,
+}
+
+/// What to install. `file_id` 0 means a file already on this PC.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub mod_id: u64,
+    pub mod_name: String,
+    pub file_id: u64,
+    pub version: String,
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
-enum Confirm {
-    Uninstall { folder: String },
-    InstallVersion {
-        version: ModFileVersion,
-        mod_id: u64,
-        mod_name: String,
-    },
-    InstallFile {
-        path: String,
-        mod_id: u64,
-        mod_name: String,
-    },
+pub enum Confirm {
+    Uninstall { folder: String, name: String },
+    Overwrite(Target),
 }
 
-#[derive(Clone, Copy)]
-enum InstallStyle {
-    Version,
-    Import,
-    Auto,
+pub struct Installed {
+    pub folder: String,
+    pub name: String,
+    pub version: String,
+    pub mod_id: u64,
 }
 
-enum Action {
-    Details(u64, String),
-    OpenPage,
-    Watch,
-    Versions(u64, String),
-    InstallVersion(ModFileVersion, u64, String),
-    Import(String, u64, String),
-    BrowseGame,
-    BrowseWatch,
+pub enum Load<T> {
+    Waiting,
+    Ready(T),
+    Failed(String),
+}
+
+enum Event {
+    Catalog(Result<(Vec<CatalogMod>, bool), NexusError>),
+    Files(u64, Result<Vec<CatalogFile>, NexusError>),
+    /// Nexus wants this account to download from the website.
+    UseBrowser(Target),
+    Done(Result<String, String>),
+}
+
+struct Watch {
+    target: Target,
+    dir: PathBuf,
+    baseline: Vec<WatchFile>,
+    prev: Vec<WatchFile>,
+    attempts: u32,
+    next: Instant,
 }
 
 pub struct App {
-    pub api_key: String,
-    pub game_root: String,
-    pub watch_folder: String,
-    pub search: String,
-    pub results: Vec<SearchMod>,
-    pub files: Vec<ModFileVersion>,
-    pub versions: Vec<ModFileVersion>,
-    pub installed: Vec<InstalledItem>,
-    pub selected_mod_id: u64,
-    pub selected_mod_name: String,
-    pub watch_baseline: Vec<WatchFile>,
-    pub watch_prev: Vec<WatchFile>,
-    pub status: String,
+    pub config: Config,
+    pub images: Images,
+    pub tab: Tab,
+    pub query: String,
+    pub category: Option<String>,
+    pub sort: Sort,
+    pub catalog: Load<Vec<CatalogMod>>,
+    /// Indexes into the catalogue after search, category and sort.
+    pub shown: Vec<usize>,
+    pub installed: Vec<Installed>,
+    /// Mod whose sheet is open, and the last one opened (for the closing slide).
+    pub open: Option<u64>,
+    pub sheet: u64,
+    pub files: Load<Vec<CatalogFile>>,
+    pub status: (Tone, String),
     pub busy: bool,
-    pub generation: u64,
-    pub watching: bool,
-
-    watch_attempts: u32,
-    watch_mod_id: u64,
-    watch_mod_name: String,
-    watch_next: Option<Instant>,
-    import_path: String,
-    debounce_at: Option<Instant>,
-    pending_search: Option<(String, u64)>,
-    confirm: Option<Confirm>,
+    pub confirm: Option<Confirm>,
+    pub scroll: f32,
+    pub reset_scroll: bool,
+    pub hero_art: Option<PathBuf>,
+    pub logo_art: Option<PathBuf>,
+    watch: Option<Watch>,
+    ctx: egui::Context,
     tx: Sender<Event>,
     rx: Receiver<Event>,
 }
 
 impl App {
-    pub fn from_config(config: Config) -> Self {
+    pub fn new(config: Config, ctx: &egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
-            api_key: config.api_key,
-            game_root: config.game_root,
-            watch_folder: config.watch_folder,
-            search: String::new(),
-            results: Vec::new(),
-            files: Vec::new(),
-            versions: Vec::new(),
+            config,
+            images: Images::new(ctx),
+            tab: Tab::Catalogue,
+            query: String::new(),
+            category: None,
+            sort: Sort::Popular,
+            catalog: Load::Waiting,
+            shown: Vec::new(),
             installed: Vec::new(),
-            selected_mod_id: 0,
-            selected_mod_name: String::new(),
-            watch_baseline: Vec::new(),
-            watch_prev: Vec::new(),
-            status: "Welcome. Set your Nexus API key, then search for a mod.".to_string(),
+            open: None,
+            sheet: 0,
+            files: Load::Waiting,
+            status: (Tone::Idle, "Ready".into()),
             busy: false,
-            generation: 0,
-            watching: false,
-            watch_attempts: 0,
-            watch_mod_id: 0,
-            watch_mod_name: String::new(),
-            watch_next: None,
-            import_path: String::new(),
-            debounce_at: None,
-            pending_search: None,
             confirm: None,
+            scroll: 0.0,
+            reset_scroll: false,
+            hero_art: paths::steam_art("library_hero.jpg"),
+            logo_art: paths::steam_art("logo.png"),
+            watch: None,
+            ctx: ctx.clone(),
             tx,
             rx,
         };
@@ -138,1051 +150,463 @@ impl App {
         app
     }
 
-    fn save_config(&self) {
-        let _ = store::save_config(&Config {
-            api_key: self.api_key.clone(),
-            game_root: self.game_root.clone(),
-            watch_folder: self.watch_folder.clone(),
+    pub fn say(&mut self, tone: Tone, message: impl Into<String>) {
+        self.status = (tone, message.into());
+    }
+
+    /// Run `job` off the UI thread and deliver its event.
+    fn spawn(&self, job: impl FnOnce() -> Event + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            let _ = tx.send(job());
+            ctx.request_repaint();
         });
     }
 
-    fn refresh_installed(&mut self) {
-        let mods = Path::new(&self.game_root).join("mods");
-        let Ok(listing) = std::fs::read_dir(mods) else {
-            self.installed.clear();
-            return;
-        };
-        let mut installed: Vec<InstalledItem> = listing
-            .flatten()
-            .filter(|entry| entry.metadata().map(|m| m.is_dir()).unwrap_or(false))
-            .map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                InstalledItem {
-                    name: name.clone(),
-                    folder: name,
+    pub fn load_catalog(&mut self) {
+        self.catalog = Load::Waiting;
+        self.spawn(|| Event::Catalog(catalog::load()));
+    }
+
+    pub fn save_config(&mut self) {
+        if !store::save_config(&self.config) {
+            self.say(Tone::Bad, "Settings could not be saved next to the manager.");
+        }
+    }
+
+    pub fn game_ready(&self) -> bool {
+        paths::is_game_root(&self.config.game_root)
+    }
+
+    pub fn watching(&self) -> bool {
+        self.watch.is_some()
+    }
+
+    pub fn idle(&self) -> bool {
+        !self.busy && !self.watching()
+    }
+
+    pub fn find(&self, mod_id: u64) -> Option<&CatalogMod> {
+        match &self.catalog {
+            Load::Ready(mods) => mods.iter().find(|m| m.mod_id == mod_id),
+            _ => None,
+        }
+    }
+
+    pub fn is_installed(&self, mod_id: u64) -> bool {
+        mod_id != 0 && self.installed.iter().any(|i| i.mod_id == mod_id)
+    }
+
+    pub fn refresh_installed(&mut self) {
+        let registry = store::load_registry();
+        self.installed = install::list_installed(&self.config.game_root)
+            .into_iter()
+            .map(|(folder, name)| {
+                let entry = registry.entries.iter().find(|e| e.folder == folder);
+                let known = if folder == DEFILADE_SE_FOLDER {
+                    DEFILADE_SE_ID
+                } else {
+                    0
+                };
+                Installed {
+                    name: entry
+                        .map(|e| e.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(name),
+                    version: entry.map(|e| e.version.clone()).unwrap_or_default(),
+                    mod_id: entry.map(|e| e.mod_id).filter(|id| *id != 0).unwrap_or(known),
+                    folder,
                 }
             })
             .collect();
-        installed.sort_by(|a, b| a.folder.cmp(&b.folder));
-        self.installed = installed;
     }
 
-    fn needs_overwrite(&self, mod_id: u64, mod_name: &str) -> bool {
-        let folder = install::sanitize_folder(mod_name);
-        if self.installed.iter().any(|i| i.folder == folder) {
-            return true;
-        }
-        let reg = store::load_registry();
-        mod_id != 0 && reg.entries.iter().any(|e| e.mod_id == mod_id)
-    }
-
-    fn start_search(&mut self, query: String, generation: u64) {
-        self.busy = true;
-        self.status = "Searching Nexus...".to_string();
-        let tx = self.tx.clone();
-        let key = self.api_key.clone();
-        thread::spawn(move || {
-            let result = nexus::search(&query, &key);
-            let _ = tx.send(Event::Search {
-                generation,
-                query,
-                result,
-            });
-        });
-    }
-
-    fn tick_debounce(&mut self, ctx: &egui::Context) {
-        let Some(deadline) = self.debounce_at else {
+    /// Recompute the visible list. Call after any filter change.
+    pub fn refilter(&mut self) {
+        self.reset_scroll = true;
+        let Load::Ready(mods) = &self.catalog else {
+            self.shown.clear();
             return;
         };
-        let now = Instant::now();
-        if now >= deadline {
-            self.debounce_at = None;
-            if let Some((query, generation)) = self.pending_search.take() {
-                if generation == self.generation && query.chars().count() >= 3 {
-                    self.start_search(query, generation);
-                }
-            }
+        let mut shown: Vec<usize> = (0..mods.len())
+            .filter(|&i| {
+                self.category
+                    .as_deref()
+                    .is_none_or(|c| mods[i].category() == c)
+                    && mods[i].matches(&self.query)
+            })
+            .collect();
+        match self.sort {
+            Sort::Popular => shown.sort_by_key(|&i| std::cmp::Reverse(mods[i].downloads)),
+            Sort::New => shown.sort_by(|&a, &b| mods[b].created_at.cmp(&mods[a].created_at)),
+            Sort::Updated => shown.sort_by(|&a, &b| mods[b].updated_at.cmp(&mods[a].updated_at)),
+        }
+        self.shown = shown;
+    }
+
+    pub fn go(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.reset_scroll = true;
+        if tab == Tab::Installed {
+            self.refresh_installed();
+        }
+    }
+
+    pub fn open_mod(&mut self, mod_id: u64) {
+        self.open = Some(mod_id);
+        self.sheet = mod_id;
+        self.files = Load::Waiting;
+        self.spawn(move || Event::Files(mod_id, catalog::files(mod_id)));
+    }
+
+    pub fn launch(&mut self) {
+        match launch_game(&self.config.game_root) {
+            Ok(()) => self.say(Tone::Good, "Defilade is starting."),
+            Err(err) => self.say(Tone::Bad, err),
+        }
+    }
+
+    /// Install, asking first when it would replace a mod already there.
+    pub fn request_install(&mut self, target: Target) {
+        if !self.idle() {
+            return;
+        }
+        if !self.game_ready() {
+            self.open = None;
+            self.go(Tab::Settings);
+            self.say(Tone::Bad, "Choose your Defilade folder first.");
+            return;
+        }
+        let folder = install::sanitize_folder(&target.mod_name);
+        if self.is_installed(target.mod_id) || self.installed.iter().any(|i| i.folder == folder) {
+            self.confirm = Some(Confirm::Overwrite(target));
         } else {
-            ctx.request_repaint_after(deadline - now);
+            self.start_install(target);
         }
     }
 
-    fn poll_events(&mut self) {
-        while let Ok(event) = self.rx.try_recv() {
-            match event {
-                Event::Search {
-                    generation,
-                    query,
-                    result,
-                } => {
-                    if generation != self.generation {
-                        continue;
-                    }
-                    self.busy = false;
-                    match result {
-                        Ok(results) => {
-                            self.status = format!("{} result(s) for \"{}\".", results.len(), query);
-                            self.results = results;
-                        }
-                        Err(err) => self.status = describe_nexus(&err),
-                    }
-                }
-                Event::Detail {
-                    mod_id,
-                    name,
-                    result,
-                } => {
-                    if mod_id != self.selected_mod_id {
-                        continue;
-                    }
-                    self.busy = false;
-                    match result {
-                        Ok(detail) => {
-                            self.files = vec![ModFileVersion {
-                                id: parse_id(&detail.main_file_version.id),
-                                game_scoped_id: parse_id(&detail.main_file_version.game_scoped_id),
-                                version: detail.version.clone(),
-                                file_name: "main file".to_string(),
-                                file_size: 0,
-                                is_primary: true,
-                            }];
-                            self.status = format!(
-                                "Primary file for {name}: game_scoped_id {}.",
-                                detail.main_file_version.game_scoped_id
-                            );
-                        }
-                        Err(err) => self.status = describe_nexus(&err),
-                    }
-                }
-                Event::Versions {
-                    file_id,
-                    name,
-                    result,
-                } => {
-                    let _ = file_id;
-                    self.busy = false;
-                    match result {
-                        Ok(versions) => {
-                            self.status = format!("{} version(s) for {name}.", versions.len());
-                            self.versions = versions;
-                        }
-                        Err(_) => {
-                            self.status = "Versions list unavailable (Nexus). Use the primary file below, or open the Nexus page and import.".to_string();
-                        }
-                    }
-                }
-                Event::Install { status } => {
-                    self.busy = false;
-                    self.status = status;
-                    self.refresh_installed();
-                }
+    pub fn start_install(&mut self, target: Target) {
+        self.busy = true;
+        let game_root = self.config.game_root.clone();
+        if let Some(path) = target.path.clone() {
+            self.say(Tone::Working, format!("Installing {}", target.mod_name));
+            self.spawn(move || Event::Done(install_and_record(&game_root, &path, &target)));
+            return;
+        }
+        self.say(Tone::Working, format!("Downloading {}", target.mod_name));
+        let key = self.config.api_key.clone();
+        self.spawn(move || {
+            if key.trim().is_empty() {
+                return Event::UseBrowser(target);
             }
-        }
-    }
-
-    fn start_select_mod(&mut self, mod_id: u64, name: String) {
-        self.selected_mod_id = mod_id;
-        self.selected_mod_name = name.clone();
-        self.files.clear();
-        self.versions.clear();
-        self.busy = true;
-        self.status = format!("Loading details for {name}...");
-        let tx = self.tx.clone();
-        let key = self.api_key.clone();
-        thread::spawn(move || {
-            let result = nexus::mod_detail(mod_id, &key);
-            let _ = tx.send(Event::Detail {
-                mod_id,
-                name,
-                result,
-            });
-        });
-    }
-
-    fn start_versions(&mut self, file_id: u64, name: String) {
-        self.busy = true;
-        self.status = "Loading versions...".to_string();
-        let tx = self.tx.clone();
-        let key = self.api_key.clone();
-        thread::spawn(move || {
-            let result = nexus::file_versions(file_id, &key);
-            let _ = tx.send(Event::Versions {
-                file_id,
-                name,
-                result,
-            });
-        });
-    }
-
-    fn start_install_version(&mut self, version: ModFileVersion, mod_id: u64, mod_name: String) {
-        self.busy = true;
-        self.status = format!("Downloading {}...", version.file_name);
-        let tx = self.tx.clone();
-        let key = self.api_key.clone();
-        let game_root = self.game_root.clone();
-        thread::spawn(move || {
-            let link = match nexus::download_link(version.game_scoped_id, &key) {
+            let link = match nexus::download_link(target.file_id, &key) {
                 Ok(link) => link,
-                Err(err) => {
-                    let _ = tx.send(Event::Install {
-                        status: describe_nexus(&err),
-                    });
-                    return;
-                }
+                // Refused, or no usable link: the website always works.
+                Err(
+                    NexusError::Http {
+                        status: 401 | 403, ..
+                    }
+                    | NexusError::NoLink
+                    | NexusError::Decode { .. },
+                ) => return Event::UseBrowser(target),
+                Err(err) => return Event::Done(Err(describe_nexus(&err))),
             };
-            let dest = Path::new(&store::data_dir()).join("download.zip");
+            let dest = Path::new(&store::data_dir()).join(download_name(&link));
             if let Err(err) = nexus::download_to_file(&link, &dest) {
-                let _ = tx.send(Event::Install {
-                    status: format!("Download failed: {}", describe_nexus(&err)),
-                });
-                return;
+                return Event::Done(Err(format!("Download failed. {}", describe_nexus(&err))));
             }
-            let status = install_collect(
-                &game_root,
-                &dest,
-                &mod_name,
-                mod_id,
-                &version.version,
-                InstallStyle::Version,
-            );
-            let _ = tx.send(Event::Install { status });
+            let result = install_and_record(&game_root, &dest, &target);
+            let _ = std::fs::remove_file(&dest);
+            Event::Done(result)
         });
     }
 
-    fn start_install_file(&mut self, path: String, mod_id: u64, mod_name: String) {
-        self.busy = true;
-        self.status = format!("Installing {mod_name}...");
-        let tx = self.tx.clone();
-        let game_root = self.game_root.clone();
-        thread::spawn(move || {
-            let status = install_collect(
-                &game_root,
-                Path::new(&path),
-                &mod_name,
-                mod_id,
-                "",
-                InstallStyle::Import,
-            );
-            let _ = tx.send(Event::Install { status });
+    pub fn install_from_disk(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Defilade mod", &["zip", "pck"])
+            .set_directory(watch::watch_folder(&self.config.watch_folder))
+            .pick_file();
+        let Some(path) = picked else { return };
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.request_install(Target {
+            mod_id: 0,
+            mod_name: name,
+            file_id: 0,
+            version: String::new(),
+            path: Some(path),
         });
     }
 
-    fn start_watch(&mut self, ctx: &egui::Context) {
-        let mod_id = self.selected_mod_id;
-        let mod_name = self.selected_mod_name.clone();
-        let dir = watch::watch_folder(&self.watch_folder);
-        if dir.as_os_str().is_empty() {
-            self.status =
-                "No watch folder: set one above (usually your Downloads folder).".to_string();
+    fn start_watch(&mut self, target: Target) {
+        let dir = watch::watch_folder(&self.config.watch_folder);
+        if !dir.is_dir() {
+            self.go(Tab::Settings);
+            self.say(Tone::Bad, "Choose your downloads folder first.");
             return;
         }
-        // Snapshot before opening the page so pre-existing files are ignored.
+        // Snapshot before opening the page so files already there are ignored.
         let baseline = watch::snapshot(&dir.to_string_lossy());
-        self.watching = true;
-        self.watch_baseline = baseline.clone();
-        self.watch_prev = baseline;
-        self.watch_attempts = 0;
-        self.watch_mod_id = mod_id;
-        self.watch_mod_name = mod_name.clone();
-        self.watch_next = Some(Instant::now() + Duration::from_secs(2));
-        self.status = format!(
-            "Watching {}. Download the file on Nexus and it will be installed automatically.",
-            dir.display()
+        self.say(
+            Tone::Working,
+            format!(
+                "In your browser, click Slow download. {} installs itself when the file arrives.",
+                target.mod_name
+            ),
         );
-        open_url(&mod_page_url(mod_id));
-        ctx.request_repaint_after(Duration::from_secs(2));
-        let _ = mod_name;
+        browse_to(&format!(
+            "{}?tab=files&file_id={}",
+            mod_page_url(target.mod_id),
+            target.file_id
+        ));
+        self.watch = Some(Watch {
+            target,
+            dir,
+            prev: baseline.clone(),
+            baseline,
+            attempts: 0,
+            next: Instant::now() + WATCH_EVERY,
+        });
     }
 
-    fn poll_watch(&mut self, ctx: &egui::Context) {
-        if !self.watching {
-            return;
+    pub fn cancel_watch(&mut self) {
+        self.watch = None;
+        self.say(Tone::Idle, "Stopped waiting for the download.");
+    }
+
+    pub fn tick(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.handle(event);
         }
-        let Some(due) = self.watch_next else {
-            return;
-        };
+        self.poll_watch();
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Catalog(Ok((mods, saved_copy))) => {
+                self.catalog = Load::Ready(mods);
+                self.refilter();
+                if saved_copy {
+                    self.say(Tone::Bad, "Nexus is unreachable. Showing the last saved list.");
+                }
+            }
+            Event::Catalog(Err(err)) => self.catalog = Load::Failed(describe_nexus(&err)),
+            Event::Files(mod_id, result) if mod_id == self.sheet => {
+                self.files = match result {
+                    Ok(files) => Load::Ready(files),
+                    Err(err) => Load::Failed(describe_nexus(&err)),
+                };
+            }
+            Event::Files(..) => {}
+            Event::UseBrowser(target) => {
+                self.busy = false;
+                self.start_watch(target);
+            }
+            Event::Done(result) => {
+                self.busy = false;
+                match result {
+                    Ok(message) => self.say(Tone::Good, message),
+                    Err(message) => self.say(Tone::Bad, message),
+                }
+                self.refresh_installed();
+            }
+        }
+    }
+
+    fn poll_watch(&mut self) {
+        let Some(watch) = &mut self.watch else { return };
         let now = Instant::now();
-        if now < due {
-            ctx.request_repaint_after(due - now);
+        if now < watch.next {
+            self.ctx.request_repaint_after(watch.next - now);
             return;
         }
-        self.watch_attempts += 1;
-        if self.watch_attempts > 60 {
-            self.watching = false;
-            self.watch_next = None;
-            self.status = "Still waiting: no new download appeared in the watch folder.".to_string();
-            return;
+        watch.attempts += 1;
+        watch.next = now + WATCH_EVERY;
+        self.ctx.request_repaint_after(WATCH_EVERY);
+        let snapshot = watch::snapshot(&watch.dir.to_string_lossy());
+        let ready = watch::new_installable(&watch.baseline, &snapshot)
+            .into_iter()
+            .find(|f| {
+                watch::stable(
+                    watch::find_in_snapshot(&watch.prev, &f.name).as_ref(),
+                    Some(f),
+                )
+            });
+        watch.prev = snapshot;
+        if let Some(file) = ready {
+            let mut target = watch.target.clone();
+            target.path = Some(watch.dir.join(file.name));
+            self.watch = None;
+            self.start_install(target);
+        } else if watch.attempts >= WATCH_LIMIT {
+            self.watch = None;
+            self.say(
+                Tone::Bad,
+                "No download arrived. Click Install again, or install the file from the Installed tab.",
+            );
         }
-        let dir = watch::watch_folder(&self.watch_folder);
-        if dir.as_os_str().is_empty() {
-            self.watching = false;
-            self.watch_next = None;
-            self.status =
-                "No watch folder: set one above (usually your Downloads folder).".to_string();
-            return;
-        }
-        let dir_text = dir.to_string_lossy().into_owned();
-        let snapshot = watch::snapshot(&dir_text);
-        for candidate in watch::new_installable(&self.watch_baseline, &snapshot) {
-            let prev = watch::find_in_snapshot(&self.watch_prev, &candidate.name);
-            if watch::stable(prev.as_ref(), Some(&candidate)) {
-                self.watching = false;
-                self.watch_next = None;
-                self.busy = true;
-                self.status = format!(
-                    "Found {} - installing {}...",
-                    candidate.name, self.watch_mod_name
-                );
-                let tx = self.tx.clone();
-                let game_root = self.game_root.clone();
-                let path = dir.join(&candidate.name);
-                let mod_id = self.watch_mod_id;
-                let mod_name = self.watch_mod_name.clone();
-                thread::spawn(move || {
-                    let status = install_collect(
-                        &game_root,
-                        &path,
-                        &mod_name,
-                        mod_id,
-                        "",
-                        InstallStyle::Auto,
-                    );
-                    let _ = tx.send(Event::Install { status });
-                });
-                return;
-            }
-        }
-        self.watch_prev = snapshot;
-        self.watch_next = Some(Instant::now() + Duration::from_secs(2));
-        ctx.request_repaint_after(Duration::from_secs(2));
     }
 
-    fn do_uninstall(&mut self, folder: String) {
-        let mut reg = store::load_registry();
-        let entry = reg
-            .entries
-            .iter()
-            .find(|e| e.folder == folder)
-            .cloned();
-        let is_game_root =
-            entry.as_ref().map(|e| e.kind == "game_root").unwrap_or(false)
-                || folder == DEFILADE_SE_FOLDER;
-        if is_game_root {
-            if install::uninstall_game_root(&self.game_root) {
-                self.status = "DefiladeSE removed and original DLL restored.".to_string();
-            } else {
-                self.status =
-                    "DefiladeSE folder removed; run Steam file-integrity check to restore the DLL."
-                        .to_string();
-            }
-        } else if install::uninstall_standard(&self.game_root, &folder) {
-            self.status = format!("Uninstalled {folder}.");
-        } else {
-            self.status = format!("Could not uninstall {folder}.");
-        }
-        if let Some(entry) = entry {
-            reg = store::remove_entry(reg, entry.mod_id);
-        } else {
-            let ids: Vec<u64> = reg
+    pub fn uninstall(&mut self, folder: &str, name: &str) {
+        let registry = store::load_registry();
+        let game_root_kind = folder == DEFILADE_SE_FOLDER
+            || registry
                 .entries
                 .iter()
-                .filter(|e| e.folder == folder)
-                .map(|e| e.mod_id)
-                .collect();
-            for id in ids {
-                reg = store::remove_entry(reg, id);
+                .any(|e| e.folder == folder && e.kind == "game_root");
+        let root = &self.config.game_root;
+        if game_root_kind {
+            if install::uninstall_game_root(root) {
+                self.say(Tone::Good, format!("{name} removed, original game file restored."));
+            } else {
+                self.say(
+                    Tone::Bad,
+                    "Removed, but the original game file is missing. In Steam, verify the game files.",
+                );
             }
+        } else if install::uninstall_standard(root, folder) {
+            self.say(Tone::Good, format!("{name} removed."));
+        } else {
+            self.say(
+                Tone::Bad,
+                format!("{name} could not be removed. Close Defilade and try again."),
+            );
+            self.refresh_installed();
+            return;
         }
-        let _ = store::save_registry(&reg);
+        let entries = registry
+            .entries
+            .into_iter()
+            .filter(|e| e.folder != folder)
+            .collect();
+        let _ = store::save_registry(&Registry { entries });
         self.refresh_installed();
     }
 
-    fn browse(&mut self, watch_folder: bool) {
-        let current = if watch_folder {
-            self.watch_folder.clone()
+    pub fn pick_folder(&mut self, downloads: bool) {
+        let current = if downloads {
+            watch::watch_folder(&self.config.watch_folder)
         } else {
-            self.game_root.clone()
+            PathBuf::from(&self.config.game_root)
         };
         let mut dialog = rfd::FileDialog::new();
-        if !current.is_empty() && Path::new(&current).is_dir() {
+        if current.is_dir() {
             dialog = dialog.set_directory(&current);
         }
         let Some(dir) = dialog.pick_folder() else {
             return;
         };
-        let text = dir.to_string_lossy().into_owned();
-        if watch_folder {
-            self.watch_folder = text;
-            self.status = "Watch folder updated.".to_string();
+        let dir = dir.to_string_lossy().into_owned();
+        if downloads {
+            self.config.watch_folder = dir;
         } else {
-            self.game_root = text;
-            self.status = "Game folder updated.".to_string();
-        }
-        self.save_config();
-        self.refresh_installed();
-    }
-
-    fn apply_action(&mut self, action: Action, ctx: &egui::Context) {
-        match action {
-            Action::Details(id, name) => self.start_select_mod(id, name),
-            Action::OpenPage => {
-                open_url(&mod_page_url(self.selected_mod_id));
-                self.status =
-                    "Opened Nexus page. Download the file, then use Import.".to_string();
-            }
-            Action::Watch => self.start_watch(ctx),
-            Action::Versions(id, name) => self.start_versions(id, name),
-            Action::InstallVersion(version, mod_id, mod_name) => {
-                if !self.busy && !self.watching {
-                    if self.needs_overwrite(mod_id, &mod_name) {
-                        self.confirm = Some(Confirm::InstallVersion {
-                            version,
-                            mod_id,
-                            mod_name,
-                        });
-                    } else {
-                        self.start_install_version(version, mod_id, mod_name);
-                    }
-                }
-            }
-            Action::Import(path, mod_id, mod_name) => {
-                let path = path.trim().to_string();
-                if path.is_empty() {
-                    return;
-                }
-                self.import_path.clear();
-                if self.needs_overwrite(mod_id, &mod_name) {
-                    self.confirm = Some(Confirm::InstallFile {
-                        path,
-                        mod_id,
-                        mod_name,
-                    });
-                } else {
-                    self.start_install_file(path, mod_id, mod_name);
-                }
-            }
-            Action::BrowseGame => self.browse(false),
-            Action::BrowseWatch => self.browse(true),
-        }
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::Frame::NONE
-            .fill(theme::PANEL)
-            .stroke(egui::Stroke::new(1.0, theme::LINE))
-            .corner_radius(egui::CornerRadius::same(3))
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("DEFILADE — MOD MANAGER")
-                            .color(theme::TEXT)
-                            .strong()
-                            .size(13.0),
-                    );
-                    let (chip, color) = if self.watching {
-                        ("· WATCHING DOWNLOADS", theme::OLIVE)
-                    } else if self.busy {
-                        ("· WORKING", theme::OLIVE)
-                    } else {
-                        ("· READY", theme::MUTED)
-                    };
-                    ui.label(egui::RichText::new(chip).color(color).size(11.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let enabled = !self.busy && !self.watching;
-                        let mut clicked = false;
-                        ui.add_enabled_ui(enabled, |ui| {
-                            clicked = widgets::primary_button(ui, "LAUNCH DEFILADE").clicked();
-                        });
-                        if clicked {
-                            match launch_game(&self.game_root) {
-                                Ok(()) => self.status = "Launching Defilade...".to_string(),
-                                Err(err) => self.status = err,
-                            }
-                        }
-                    });
-                });
-                let width = ui.available_width();
-                widgets::header_sweep(ui, width);
-                let _ = ctx;
-            });
-    }
-
-    fn left_column(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut action: Option<Action> = None;
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, theme::SPACE_2);
-
-        widgets::panel(ui, "CONNECTION", |ui| {
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - theme::SPACE_2) / 2.0;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(w);
-                        if widgets::text_field(ui, "Nexus API key", &mut self.api_key).changed() {
-                            self.status = "API key saved locally.".to_string();
-                            self.save_config();
-                        }
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(w);
-                        if widgets::text_field(ui, "Game folder", &mut self.game_root).changed() {
-                            self.status = "Game folder updated.".to_string();
-                            self.save_config();
-                            self.refresh_installed();
-                        }
-                    },
-                );
-            });
-            ui.add_space(theme::SPACE_2);
-            ui.horizontal(|ui| {
-                if widgets::neutral_button(ui, "BROWSE GAME FOLDER").clicked() {
-                    action = Some(Action::BrowseGame);
-                }
-                if widgets::neutral_button(ui, "BROWSE DOWNLOADS").clicked() {
-                    action = Some(Action::BrowseWatch);
-                }
-            });
-            ui.add_space(theme::SPACE_2);
-            if widgets::text_field(ui, "Watch folder (Downloads)", &mut self.watch_folder).changed() {
-                self.status = "Watch folder updated.".to_string();
-                self.save_config();
-            }
-            if self.api_key.is_empty() {
-                ui.add_space(theme::SPACE_2);
-                amber_hint(
-                    ui,
-                    "NO API KEY YET",
-                    "Search works without a key, but downloads need one. Get it free on Nexus under your account: API access.",
-                );
-            }
-        });
-        ui.add_space(theme::SPACE_3);
-
-        widgets::panel(ui, "SEARCH MODS", |ui| {
-            ui.label(
-                egui::RichText::new("Type at least 3 letters")
-                    .color(theme::MUTED)
-                    .size(11.5),
-            );
-            let response = widgets::text_field(ui, "Search mods (3+ letters)", &mut self.search);
-            if response.changed() {
-                self.generation += 1;
-                let len = self.search.chars().count();
-                if len >= 3 {
-                    self.pending_search = Some((self.search.clone(), self.generation));
-                    let deadline = Instant::now() + Duration::from_millis(350);
-                    self.debounce_at = Some(deadline);
-                    ctx.request_repaint_after(Duration::from_millis(350));
-                } else {
-                    self.results.clear();
-                    self.pending_search = None;
-                    self.debounce_at = None;
-                }
-            }
-            if self.busy {
-                ui.label(
-                    egui::RichText::new("SEARCHING NEXUS...")
-                        .color(theme::OLIVE)
-                        .size(11.5),
-                );
-            }
-            if self.results.is_empty() && self.search.chars().count() >= 3 && !self.busy {
-                ui.label(
-                    egui::RichText::new("No results yet.")
-                        .color(theme::MUTED)
-                        .size(11.5),
-                );
-            }
-            let results = self.results.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("results_scroll")
-                .max_height(170.0)
-                .show(ui, |ui| {
-                    for r in &results {
-                        let id = parse_id(&r.game_scoped_id);
-                        let name = r.name.clone();
-                        widgets::fade_in(ui, &format!("result-{}", r.id), |ui| {
-                            card(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("{}  (v{})", r.name, r.version))
-                                        .color(theme::TEXT)
-                                        .size(12.5),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "by {} · {}",
-                                        r.author.name, r.category.name
-                                    ))
-                                    .color(theme::MUTED)
-                                    .size(11.5),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("{} downloads", r.downloads))
-                                        .color(theme::MUTED)
-                                        .size(12.5),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add_enabled_ui(!self.busy, |ui| {
-                                                if widgets::primary_button(ui, "DETAILS").clicked() {
-                                                    action = Some(Action::Details(id, name.clone()));
-                                                }
-                                            });
-                                        },
-                                    );
-                                });
-                            });
-                        });
-                        ui.add_space(theme::SPACE_2);
-                    }
-                });
-        });
-        ui.add_space(theme::SPACE_3);
-
-        if !self.selected_mod_name.is_empty() {
-            let mod_id = self.selected_mod_id;
-            let mod_name = self.selected_mod_name.clone();
-            widgets::panel(ui, &format!("FILES — {}", self.selected_mod_name), |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Download is free-account blocked (403). Open the Nexus page, download the file, then import it below.",
-                    )
-                    .color(theme::MUTED)
-                    .size(11.5),
-                );
-                ui.horizontal(|ui| {
-                    if widgets::neutral_button(ui, "OPEN NEXUS PAGE").clicked() {
-                        action = Some(Action::OpenPage);
-                    }
-                    ui.add_enabled_ui(!self.busy && !self.watching, |ui| {
-                        if widgets::primary_button(ui, "DOWNLOAD & AUTO-INSTALL").clicked() {
-                            action = Some(Action::Watch);
-                        }
-                    });
-                });
-                let import_resp = widgets::text_field(
-                    ui,
-                    "Path to downloaded .zip or .pck",
-                    &mut self.import_path,
-                );
-                let enter = import_resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let mut import_clicked = false;
-                ui.horizontal(|ui| {
-                    import_clicked = widgets::neutral_button(ui, "IMPORT & INSTALL").clicked();
-                });
-                if (import_clicked || enter) && !self.busy {
-                    action = Some(Action::Import(
-                        self.import_path.clone(),
-                        mod_id,
-                        mod_name.clone(),
-                    ));
-                }
-                if self.files.is_empty() {
-                    ui.label(
-                        egui::RichText::new("Loading...")
-                            .color(theme::MUTED)
-                            .size(11.5),
-                    );
-                }
-                let files = self.files.clone();
-                egui::ScrollArea::vertical()
-                    .id_salt("files_scroll")
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        for f in &files {
-                            let fid = f.id;
-                            let fname = f.file_name.clone();
-                            widgets::fade_in(ui, &format!("file-{}", f.id), |ui| {
-                                card(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "v{} — {}",
-                                            f.version, f.file_name
-                                        ))
-                                        .color(theme::TEXT)
-                                        .size(12.5),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!("{} bytes", f.file_size))
-                                            .color(theme::MUTED)
-                                            .size(12.5),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_enabled_ui(!self.busy, |ui| {
-                                                    if widgets::primary_button(ui, "VERSIONS")
-                                                        .clicked()
-                                                    {
-                                                        action = Some(Action::Versions(
-                                                            fid,
-                                                            fname.clone(),
-                                                        ));
-                                                    }
-                                                });
-                                            },
-                                        );
-                                    });
-                                });
-                            });
-                            ui.add_space(theme::SPACE_2);
-                        }
-                    });
-            });
-            ui.add_space(theme::SPACE_3);
-        }
-
-        if !self.versions.is_empty() {
-            let mod_id = self.selected_mod_id;
-            let mod_name = self.selected_mod_name.clone();
-            widgets::panel(ui, "VERSIONS", |ui| {
-                ui.label(
-                    egui::RichText::new("Pick one to install")
-                        .color(theme::MUTED)
-                        .size(11.5),
-                );
-                let versions = self.versions.clone();
-                egui::ScrollArea::vertical()
-                    .id_salt("versions_scroll")
-                    .max_height(150.0)
-                    .show(ui, |ui| {
-                        for ver in &versions {
-                            let version = ver.clone();
-                            widgets::fade_in(ui, &format!("version-{}", ver.id), |ui| {
-                                card(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "v{} — {}",
-                                            ver.version, ver.file_name
-                                        ))
-                                        .color(theme::TEXT)
-                                        .size(12.5),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!("{} bytes", ver.file_size))
-                                            .color(theme::MUTED)
-                                            .size(12.5),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_enabled_ui(!self.busy && !self.watching, |ui| {
-                                                    if widgets::primary_button(ui, "INSTALL")
-                                                        .clicked()
-                                                    {
-                                                        action = Some(Action::InstallVersion(
-                                                            version.clone(),
-                                                            mod_id,
-                                                            mod_name.clone(),
-                                                        ));
-                                                    }
-                                                });
-                                            },
-                                        );
-                                    });
-                                });
-                            });
-                            ui.add_space(theme::SPACE_2);
-                        }
-                    });
-            });
-            ui.add_space(theme::SPACE_3);
-        }
-
-        if let Some(action) = action {
-            self.apply_action(action, ctx);
-        }
-    }
-
-    fn right_column(&mut self, ui: &mut egui::Ui) {
-        let mut confirm_uninstall: Option<String> = None;
-        let mut refresh = false;
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, theme::SPACE_2);
-
-        widgets::panel(ui, "INSTALLED MODS", |ui| {
-            ui.label(
-                egui::RichText::new("Folders found in mods/")
-                    .color(theme::MUTED)
-                    .size(11.5),
-            );
-            if self.installed.is_empty() {
-                ui.label(
-                    egui::RichText::new(
-                        "Nothing installed yet. Search and install a mod on the left.",
-                    )
-                    .color(theme::MUTED)
-                    .size(11.5),
-                );
-            }
-            let installed = self.installed.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("installed_scroll")
-                .max_height(200.0)
-                .show(ui, |ui| {
-                    for item in &installed {
-                        let folder = item.folder.clone();
-                        widgets::fade_in(ui, &format!("installed-{}", item.folder), |ui| {
-                            card(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&item.name)
-                                        .color(theme::TEXT)
-                                        .size(12.5),
-                                );
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if widgets::danger_button(ui, "UNINSTALL").clicked() {
-                                                confirm_uninstall = Some(folder.clone());
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-                        });
-                        ui.add_space(theme::SPACE_2);
-                    }
-                });
-            ui.horizontal(|ui| {
-                if widgets::neutral_button(ui, "REFRESH INSTALLED").clicked() {
-                    refresh = true;
-                }
-            });
-        });
-        if refresh {
+            self.config.game_root = dir;
             self.refresh_installed();
         }
-        if let Some(folder) = confirm_uninstall {
-            self.confirm = Some(Confirm::Uninstall { folder });
-        }
-        ui.add_space(theme::SPACE_3);
-
-        if !self.status.is_empty() {
-            widgets::panel(ui, "STATUS", |ui| {
-                ui.label(
-                    egui::RichText::new(&self.status)
-                        .color(theme::MUTED)
-                        .size(12.5),
-                );
-            });
-            ui.add_space(theme::SPACE_3);
-        }
-
-        if self.watching {
-            amber_hint(
-                ui,
-                "WATCHING DOWNLOADS",
-                "Download the file on Nexus. The manager will detect it and install it automatically.",
-            );
-        }
-    }
-
-    fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        let Some(confirm) = self.confirm.clone() else {
-            return;
-        };
-        let (title, message, confirm_label) = match &confirm {
-            Confirm::Uninstall { folder } => (
-                "Uninstall mod",
-                format!("Remove \"{folder}\" from the game's mods folder?"),
-                "UNINSTALL",
-            ),
-            Confirm::InstallVersion { mod_name, .. } => (
-                "Overwrite mod",
-                format!("\"{mod_name}\" is already installed. Overwrite it?"),
-                "OVERWRITE",
-            ),
-            Confirm::InstallFile { mod_name, .. } => (
-                "Overwrite mod",
-                format!("\"{mod_name}\" is already installed. Overwrite it?"),
-                "OVERWRITE",
-            ),
-        };
-        let mut decision: Option<bool> = None;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_min_width(320.0);
-                ui.label(egui::RichText::new(message).color(theme::TEXT));
-                ui.add_space(theme::SPACE_3);
-                ui.horizontal(|ui| {
-                    if widgets::neutral_button(ui, "CANCEL").clicked() {
-                        decision = Some(false);
-                    }
-                    let primary = matches!(confirm, Confirm::Uninstall { .. });
-                    if primary {
-                        if widgets::danger_button(ui, confirm_label).clicked() {
-                            decision = Some(true);
-                        }
-                    } else if widgets::primary_button(ui, confirm_label).clicked() {
-                        decision = Some(true);
-                    }
-                });
-            });
-        match decision {
-            Some(true) => {
-                self.confirm = None;
-                match confirm {
-                    Confirm::Uninstall { folder } => self.do_uninstall(folder),
-                    Confirm::InstallVersion {
-                        version,
-                        mod_id,
-                        mod_name,
-                    } => self.start_install_version(version, mod_id, mod_name),
-                    Confirm::InstallFile {
-                        path,
-                        mod_id,
-                        mod_name,
-                    } => self.start_install_file(path, mod_id, mod_name),
-                }
-            }
-            Some(false) => self.confirm = None,
-            None => {}
-        }
+        self.save_config();
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.poll_events();
-        self.tick_debounce(&ctx);
-        self.poll_watch(&ctx);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| {
-                widgets::backdrop(ui);
-                egui::Frame::NONE
-                    .inner_margin(egui::Margin::same(16))
-                    .show(ui, |ui| {
-                        self.header(ui, &ctx);
-                        ui.add_space(theme::SPACE_3);
-                        ui.horizontal_top(|ui| {
-                            let right_w = 340.0;
-                            let left_w =
-                                (ui.available_width() - right_w - theme::SPACE_4).max(280.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(left_w, ui.available_height()),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(left_w);
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("left_scroll")
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            self.left_column(ui, &ctx);
-                                        });
-                                },
-                            );
-                            ui.add_space(theme::SPACE_4);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(right_w, ui.available_height()),
-                                egui::Layout::top_down(egui::Align::Min),
-                                |ui| {
-                                    ui.set_width(right_w);
-                                    self.right_column(ui);
-                                },
-                            );
-                        });
-                    });
-            });
-        self.confirm_dialog(&ctx);
-    }
-}
-
-fn parse_id(text: &str) -> u64 {
-    text.parse::<u64>().unwrap_or(0)
-}
-
-fn mod_page_url(mod_id: u64) -> String {
+pub fn mod_page_url(mod_id: u64) -> String {
     format!(
-        "https://www.nexusmods.com/games/{}/mods/{}",
-        paths::GAME_DOMAIN,
-        mod_id
+        "https://www.nexusmods.com/{}/mods/{mod_id}",
+        paths::GAME_DOMAIN
     )
 }
 
-fn install_collect(
-    game_root: &str,
-    path: impl AsRef<Path>,
-    mod_name: &str,
-    mod_id: u64,
-    version: &str,
-    style: InstallStyle,
-) -> String {
-    match install::install_file(game_root, path, mod_name) {
-        Ok(kind) => {
-            let (kind_name, folder) = match kind {
-                install::InstallKind::Standard { folder } => ("standard", folder),
-                install::InstallKind::GameRoot => ("game_root", DEFILADE_SE_FOLDER.to_string()),
-            };
-            let reg = store::load_registry();
-            let entry = RegistryEntry {
-                mod_id,
-                name: mod_name.to_string(),
-                kind: kind_name.to_string(),
-                folder,
-                version: version.to_string(),
-            };
-            let reg = store::upsert(reg, entry);
-            let _ = store::save_registry(&reg);
-            match style {
-                InstallStyle::Version => format!("Installed {mod_name} ({version})."),
-                InstallStyle::Import => format!("Imported {mod_name}."),
-                InstallStyle::Auto => {
-                    format!("Auto-installed {mod_name} from the downloaded file.")
-                }
-            }
-        }
-        Err(err) => install::describe_install(&err),
+pub fn browse_to(url: &str) {
+    if !cfg!(test) {
+        open_url(url);
     }
 }
 
-fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(theme::PANEL_ALT)
-        .stroke(egui::Stroke::new(1.0, theme::LINE_MUTED))
-        .corner_radius(egui::CornerRadius::same(3))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            body(ui);
-        });
+/// `download.<ext>` with the extension of the linked file, `.zip` by default.
+fn download_name(link: &str) -> &'static str {
+    let path = link.split(['?', '#']).next().unwrap_or(link);
+    if path.to_ascii_lowercase().ends_with(".pck") {
+        "download.pck"
+    } else {
+        "download.zip"
+    }
 }
 
-fn amber_hint(ui: &mut egui::Ui, title: &str, body: &str) {
-    egui::Frame::NONE
-        .fill(theme::AMBER_BG)
-        .stroke(egui::Stroke::new(1.0, theme::AMBER))
-        .corner_radius(egui::CornerRadius::same(3))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(title)
-                    .color(theme::AMBER)
-                    .size(11.5),
-            );
-            ui.label(
-                egui::RichText::new(body)
-                    .color(theme::MUTED)
-                    .size(11.5),
-            );
-        });
+fn install_and_record(game_root: &str, path: &Path, target: &Target) -> Result<String, String> {
+    let kind = install::install_file(game_root, path, &target.mod_name)
+        .map_err(|err| install::describe_install(&err))?;
+    let (kind, folder) = match kind {
+        install::InstallKind::Standard { folder } => ("standard", folder),
+        install::InstallKind::GameRoot => ("game_root", DEFILADE_SE_FOLDER.to_string()),
+    };
+    let entry = RegistryEntry {
+        mod_id: target.mod_id,
+        name: target.mod_name.clone(),
+        kind: kind.to_string(),
+        folder: folder.clone(),
+        version: target.version.clone(),
+    };
+    // Keyed by folder: files installed from disk all share mod id 0.
+    let mut registry = store::load_registry();
+    registry.entries.retain(|e| e.folder != folder);
+    registry.entries.push(entry);
+    let _ = store::save_registry(&registry);
+    Ok(format!("{} is installed.", target.mod_name))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dm-app-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn browser_download_is_detected_and_installed() {
+        let (game, downloads) = (temp("game"), temp("downloads"));
+        std::fs::write(downloads.join("old.pck"), b"old").unwrap();
+        let config = Config {
+            game_root: game.to_string_lossy().into_owned(),
+            watch_folder: downloads.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(config, &egui::Context::default());
+        // No API key: the install must fall back to the browser.
+        app.start_install(Target {
+            mod_id: 203,
+            mod_name: "The Undead".into(),
+            file_id: 7,
+            version: "1.2".into(),
+            path: None,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.watching() {
+            app.tick();
+            assert!(Instant::now() < deadline, "never started watching");
+        }
+        std::fs::write(downloads.join("undead.pck"), b"new").unwrap();
+        while !app.is_installed(203) {
+            if let Some(watch) = &mut app.watch {
+                watch.next = Instant::now();
+            }
+            app.tick();
+            assert!(Instant::now() < deadline, "{}", app.status.1);
+        }
+        assert!(game.join("mods/The_Undead/undead.pck").is_file());
+        assert!(!game.join("mods/The_Undead/old.pck").exists());
+        assert_eq!(app.installed[0].version, "1.2");
+
+        app.uninstall("The_Undead", "The Undead");
+        assert!(app.installed.is_empty());
+        assert!(!game.join("mods/The_Undead").exists());
+    }
+
+    #[test]
+    fn download_name_keeps_the_archive_type() {
+        assert_eq!(download_name("https://x/y/Mod.PCK?md5=a.zip"), "download.pck");
+        assert_eq!(download_name("https://x/y/mod.zip?k=1"), "download.zip");
+    }
+}

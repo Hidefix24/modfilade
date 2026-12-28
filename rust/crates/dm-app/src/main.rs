@@ -1,8 +1,14 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
+mod hero;
+mod images;
 mod theme;
+mod views;
 mod widgets;
 
 use app::App;
+use eframe::egui_wgpu::{wgpu::Backends, WgpuSetup};
 
 fn main() -> eframe::Result {
     let mut config = dm_core::store::load_config();
@@ -12,18 +18,25 @@ fn main() -> eframe::Result {
             let _ = dm_core::store::save_config(&config);
         }
     }
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1024.0, 720.0])
+            .with_inner_size([1280.0, 840.0])
+            .with_min_inner_size([960.0, 640.0])
             .with_title("Defilade Mod Manager"),
         ..Default::default()
     };
+    // DirectX 12 is native to Windows; measured at 0% CPU when idle. GL is the fallback.
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = Backends::DX12 | Backends::GL;
+    }
     eframe::run_native(
         "Defilade Mod Manager",
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(App::from_config(config)))
+            let mut app = App::new(config, &cc.egui_ctx);
+            app.load_catalog();
+            Ok(Box::new(app))
         }),
     )
 }

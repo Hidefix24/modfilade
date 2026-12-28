@@ -7,3 +7,7 @@ edition = "2021"
 eframe = "0.38"
 dm-core = { path = "../dm-core" }
 rfd = "0.17"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu"] }
