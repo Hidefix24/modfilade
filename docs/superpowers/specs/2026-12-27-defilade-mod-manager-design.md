@@ -1,7 +1,7 @@
 # Defilade Mod Manager — Design
 
 Date: 2026-12-27
-Status: proposed (not yet approved — user said "ok fonce" to build; this doc still carries the corrections below)
+Status: proposed (not yet approved — user said "ok fonce" to build; decisions settled by grill-with-docs rounds 2026-12-28, recorded in docs/adr/0001-0005)
 
 ## Intent
 
@@ -18,12 +18,14 @@ leaves the player's own machine.
   `C:\Program Files (x86)\Steam\steamapps\common\Defilade\`).
 - Most mods require **DefiladeSE** (Nexus mod #3) first; it replaces
   `libsentry.windows.release.x86_64.dll` and provides the F9 in-game menu.
+  The manager assumes every mod requires it: before installing, it checks
+  whether DefiladeSE is already present and installs it first if not (ADR 0001).
 - Nexus Mods has ~160–200 Defilade mods (game domain `defilade`, game id 11349).
 
 ## Goals (v1)
 
 - Window app (Blood `ui` + `ui.app`), single window.
-- Search Defilade mods on Nexus (`POST /mods/search`, `games: ["defilade"]`).
+- Search Defilade mods on Nexus live (`POST /mods/search`, `games: ["defilade"]`): fires at 3+ characters with a debounce pause; the most recent request wins (ADR 0005).
 - List the files of a mod via `GET /mods/{id}/files`, then the downloadable
   versions of each file via `GET /mod-files/{id}/versions`, pick one, and
   download it via the API (`GET /games/defilade/mod-file-versions/{game_scoped_id}/download-link`)
@@ -33,10 +35,16 @@ leaves the player's own machine.
   (DefiladeSE) are extracted under `<game>` instead.
 - Import a `.zip`/`.pck` already downloaded by hand (Nexus free-user
   download-key fallback), installing it the same way.
-- List installed mods (from `<game>\mods\` + the manager's local registry),
-  uninstall them, and launch Defilade.
+- List installed mods by scanning `<game>\mods\` (hand-placed folders
+  included), uninstall them, and launch Defilade. The install registry is
+  kept for uninstall metadata, but the list itself is a directory scan.
+- A download failure leaves nothing half-installed: the partial file is
+  discarded and a plain message is shown; the player can retry. Launching
+  the game is disabled while a download/install is in progress.
 - Per-player Nexus API key, entered in the UI and stored only in a local
-  config file under the manager's data folder. No shared key.
+  config file under the manager's data folder. No shared key. The key is
+  stored in plain text (ADR 0004); the data folder sits next to the
+  executable (ADR 0003).
 
 ## Non-goals (v1)
 
@@ -151,8 +159,9 @@ Design notes:
   the install kind and the list of paths it created.
 - Game folder discovery: scan `steamapps\common\Defilade` under each Steam
   library found from `steamapps\libraryfolders.vdf` (fallback: default
-  `C:\Program Files (x86)\Steam\steamapps\common\Defilade`); allow manual
-  entry in the UI. Validate by checking `Defilade.exe` exists.
+  `C:\Program Files (x86)\Steam\steamapps\common\Defilade`). If not found,
+  the player picks the folder manually in the UI; validation requires
+  `Defilade.exe` to be present.
 
 ## Testing
 
