@@ -1,0 +1,93 @@
+namespace manager
+
+test "safe_entry rejects traversal and absolute paths" {
+    assert !safe_entry("../evil.txt")
+    assert !safe_entry("a/../../evil.txt")
+    assert !safe_entry("/abs/path.txt")
+    assert !safe_entry("\\windows\\path.txt")
+    assert !safe_entry("C:/drive/file.txt")
+    assert !safe_entry("")
+    assert safe_entry("MyMod/mod.json")
+    assert safe_entry("mods/DefiladeSE/core/mod.json")
+    assert safe_entry("libsentry.windows.release.x86_64.dll")
+}
+
+test "classify detects game-root archives" {
+    let kind = classify(["libsentry.windows.release.x86_64.dll", "mods/DefiladeSE/core/mod.json"], "DefiladeSE")
+    assert kind is .GameRoot
+    let kind2 = classify(["MyMod/mod.json", "MyMod/main.gd"], "MyMod")
+    match kind2 {
+        .Standard { folder } => assert folder == "MyMod",
+        .GameRoot => assert false,
+    }
+    let kind3 = classify(["mod.json", "main.gd"], "Flat Mod")
+    match kind3 {
+        .Standard { folder } => assert folder == "Flat_Mod",
+        .GameRoot => assert false,
+    }
+}
+
+test "sanitize_folder makes a safe single name" {
+    assert sanitize_folder("Cool Mod!") == "Cool_Mod_"
+    assert sanitize_folder("DefiladeSE") == "DefiladeSE"
+    assert sanitize_folder("") == "Mod"
+    assert sanitize_folder("a/b\\c") == "a_b_c"
+}
+
+test "strip_top removes the top folder" {
+    assert strip_top("MyMod/sub/file.txt", "MyMod") == "sub/file.txt"
+    assert strip_top("MyMod/mod.json", "MyMod") == "mod.json"
+    assert strip_top("other/file.txt", "MyMod") == "other/file.txt"
+}
+
+test "install_zip installs a standard mod under mods/<folder>" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("mm-install")?
+        defer { td.close_quiet() }
+        let game = td.join("game")?
+        let pkg = zip.Archive.new()
+        pkg.put("CoolMod/mod.json", b"{\"name\":\"CoolMod\"}" , zip.Method.Stored)?
+        pkg.put("CoolMod/scripts/main.gd", b"extends Node", zip.Method.Stored)?
+        let zip_path = td.join("cool.zip")?
+        std.sys.Fs.write(zip_path, zip.Archive.to_bytes(pkg))?
+        let result = install_zip(game, zip_path, "Cool Mod")
+        match result {
+            .Ok(.Standard { folder }) => assert folder == "CoolMod",
+            _ => assert false,
+        }
+        let installed = std.path.join(std.path.join(game, "mods"), "CoolMod/mod.json")
+        assert std.sys.Fs.exists(std.path.join(std.path.join(game, "mods"), "CoolMod")) ?? false
+        assert (std.sys.Fs.read_text(installed) ?? "") == "{\"name\":\"CoolMod\"}"
+    }
+}
+
+test "install_zip refuses traversal entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("mm-traversal")?
+        defer { td.close_quiet() }
+        let game = td.join("game")?
+        let pkg = zip.Archive.new()
+        pkg.put("../evil.txt", b"x", zip.Method.Stored)?
+        let zip_path = td.join("evil.zip")?
+        std.sys.Fs.write(zip_path, zip.Archive.to_bytes(pkg))?
+        match install_zip(game, zip_path, "Evil") {
+            .Err(.UnsafePath { .. }) => {},
+            _ => assert false,
+        }
+    }
+}
+
+test "ensure_dll_backup never overwrites libsentry_orig.dll" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("mm-dll")?
+        defer { td.close_quiet() }
+        let game = td.join("game")?
+        std.sys.Fs.make_dir_all(game)?
+        std.sys.Fs.write(std.path.join(game, "libsentry.windows.release.x86_64.dll"), b"ORIGINAL")?
+        assert ensure_dll_backup(game)
+        assert std.sys.Fs.read_text(std.path.join(game, "libsentry_orig.dll"))? == "ORIGINAL"
+        std.sys.Fs.write(std.path.join(game, "libsentry.windows.release.x86_64.dll"), b"PROXY2")?
+        assert ensure_dll_backup(game)
+        assert std.sys.Fs.read_text(std.path.join(game, "libsentry_orig.dll"))? == "ORIGINAL"
+    }
+}

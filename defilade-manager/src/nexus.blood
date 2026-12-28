@@ -1,0 +1,200 @@
+/// Nexus Mods v3 API client for the Defilade Mod Manager.
+/// All calls use the `http.Client` service; the UI provides `http.Client.Host`.
+namespace manager
+
+pub const NEXUS_BASE: str = "https://api.nexusmods.com/v3"
+
+/// A Nexus failure, in plain language for the UI. The API key is never included.
+pub enum NexusError {
+    Http { status: u16, detail: str },
+    Network { detail: str },
+    Decode { detail: str },
+    NoLink,
+}
+
+pub fn describe_nexus(err: NexusError) -> str {
+    match err {
+        .Http { status, detail } => "Nexus error $status: $detail",
+        .Network { detail } => "Network problem: $detail",
+        .Decode { detail } => "Nexus answered something unexpected: $detail",
+        .NoLink => "Nexus did not return a download link.",
+    }
+}
+
+/// Turn a transport/HTTP failure into a NexusError. A 403 on download-link
+/// means the account needs a website-generated download key (manual import).
+pub fn from_client_error(err: http.ClientError) -> NexusError {
+    match err {
+        .Request { kind, .. } => .Network { detail: http.ClientError.describe(err) },
+        .Response { status, .. } => .Http { status, detail: http.ClientError.describe(err) },
+    }
+}
+
+pub fn with_key(move req: http.ClientRequest, api_key: str) -> http.ClientRequest fails { NexusError } {
+    try {
+        req.with_header("apikey", api_key)?
+    } catch {
+        _ => fail .Network { detail: "the API key contains characters Nexus rejects" },
+    }
+}
+
+/// `POST /mods/search` with only a query. The live API rejects extra
+/// fields (422); the game filter is applied client-side on `game_id`.
+/// Works without an API key; the key is attached when one is known.
+pub fn search(query: str, api_key: str) -> Vec<SearchMod> needs { http.Client } fails { NexusError } {
+    let body: str = "{\"query\":\""
+    body.push(query)
+    body.push("\"}")
+    let req = http.ClientRequest.post("${NEXUS_BASE}/mods/search").with_json_body(body)
+    if !api_key.is_empty() { req = with_key(req, api_key)? }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let ok = try {
+        resp.filter_status_ok()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let parsed = try {
+        ok.json<SearchResponse>()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let out: Vec<SearchMod> = []
+    for m in parsed.data.mods {
+        out.push(m.clone())
+    }
+    out
+}
+
+/// `GET /games/{domain}/mods/{game_scoped_id}` — mod details, including
+/// the primary file version (the download target).
+pub fn mod_detail(game_scoped_id: u64, api_key: str) -> ModDetailData needs { http.Client } fails { NexusError } {
+    let url: str = "${NEXUS_BASE}/games/${GAME_DOMAIN}/mods/"
+    std.text.push_u64(mut url, game_scoped_id)
+    let req = http.ClientRequest.get(url)
+    if !api_key.is_empty() { req = with_key(req, api_key)? }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let ok = try {
+        resp.filter_status_ok()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let parsed = try {
+        ok.json<ModDetailResponse>()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    parsed.data
+}
+
+/// `GET /mod-files/{file_id}/versions` — downloadable versions of one file.
+pub fn file_versions(file_id: u64, api_key: str) -> Vec<ModFileVersion> needs { http.Client } fails { NexusError } {
+    let url: str = "${NEXUS_BASE}/mod-files/"
+    std.text.push_u64(mut url, file_id)
+    url.push("/versions")
+    let req = http.ClientRequest.get(url)
+    if !api_key.is_empty() { req = with_key(move req, api_key)? }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let ok = try {
+        resp.filter_status_ok()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let parsed = try {
+        ok.json<ModFileVersionsResponse>()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    parsed.versions
+}
+
+/// `GET /games/{domain}/mod-file-versions/{game_scoped_id}/download-link`.
+/// Uses the *version's* game_scoped_id. A 403 here means the account must
+/// download from the website; the UI offers manual import instead.
+pub fn download_link(game_scoped_id: u64, api_key: str) -> str needs { http.Client } fails { NexusError } {
+    let url: str = "${NEXUS_BASE}/games/${GAME_DOMAIN}/mod-file-versions/"
+    std.text.push_u64(mut url, game_scoped_id)
+    url.push("/download-link")
+    let req = http.ClientRequest.get(url)
+    req = with_key(move req, api_key)?
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let ok = try {
+        resp.filter_status_ok()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let parsed = try {
+        ok.json<DownloadLinksResponse>()?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    if parsed.links.len() == 0 { fail .NoLink }
+    parsed.links[0].url.clone()
+}
+
+/// Download `url` into `dest`, streaming chunks to disk. On any failure the
+/// partial file is removed; the caller decides what to show.
+pub fn download_to_file(url: str, dest: str) -> u64 needs { http.Client, std.sys.Fs } fails { NexusError, std.sys.IoError } {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming())
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail from_client_error(err),
+    }
+    let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+    if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
+        fail .Http { status, detail: "download refused" }
+    }
+    let fd = try {
+        std.sys.Fs.open(dest, std.sys.OpenHow.Truncate)?
+    } catch {
+        err => {
+            http.Client.close_body_quiet(move body)
+            fail err
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let total: u64 = 0
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut body, 65536u64)?
+        } catch {
+            err => {
+                http.Client.close_body_quiet(move body)
+                std.sys.Fs.remove(dest) ?? ()
+                fail from_client_error(err)
+            }
+        }
+        if chunk.data.len() > 0 {
+            try {
+                std.sys.Fs.write_all(fd, chunk.data.view_of())?
+            } catch {
+                err => {
+                    http.Client.close_body_quiet(move body)
+                    std.sys.Fs.remove(dest) ?? ()
+                    fail err
+                }
+            }
+            total += chunk.data.len()
+        }
+        if chunk.done { break }
+    }
+    http.Client.close_body_quiet(move body)
+    total
+}

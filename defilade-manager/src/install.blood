@@ -1,0 +1,226 @@
+/// Install logic: decide where an archive belongs, extract it safely, and
+/// restore the game when a mod is uninstalled. Pure decisions live in the
+/// `classify_*` functions; filesystem writes happen in `install_*` /
+/// `uninstall_*`, all under `std.sys.Fs`.
+namespace manager
+
+pub const SENTRY_DLL: str = "libsentry.windows.release.x86_64.dll"
+pub const SENTRY_ORIG: str = "libsentry_orig.dll"
+pub const DEFILADE_SE_FOLDER: str = "DefiladeSE"
+
+pub enum InstallKind {
+    /// Extract under `<game>/mods/<folder>`.
+    Standard { folder: str },
+    /// Extract under `<game>` (DefiladeSE: DLL + `mods/DefiladeSE/`).
+    GameRoot,
+}
+
+pub enum InstallError {
+    /// An entry path escapes the destination (traversal, absolute, drive).
+    UnsafePath { entry: str },
+    /// A path that must be a directory is a file, or vice versa.
+    BadLayout { detail: str },
+    /// The zip could not be read (bad archive, checksum, unsupported feature).
+    BadArchive { detail: str },
+    /// The source file is neither a zip nor a `.pck`.
+    UnknownFormat { detail: str },
+    Io { detail: str },
+}
+
+pub fn describe_install(err: InstallError) -> str {
+    match err {
+        .UnsafePath { entry } => "Unsafe path in archive: $entry",
+        .BadLayout { detail } => "Unexpected archive layout: $detail",
+        .BadArchive { detail } => "Archive is damaged or unsupported: $detail",
+        .UnknownFormat { detail } => "Unknown file format: $detail",
+        .Io { detail } => "File problem: $detail",
+    }
+}
+
+/// Entry names are zip-style (`/` separators). A safe entry is relative,
+/// non-empty, not a drive/absolute path, and contains no `..` segment.
+pub fn safe_entry(entry: str) -> bool {
+    if entry.is_empty() { return false }
+    if entry.starts_with("/") || entry.starts_with("\\") { return false }
+    if entry.len() >= 2 && entry[1..2] == ":" { return false }
+    for seg in std.text.split(entry, "/") {
+        if seg == ".." || seg == "." { return false }
+    }
+    true
+}
+
+/// `true` when an entry list looks like a game-root archive (DefiladeSE):
+/// the sentry DLL at the root or a `mods/DefiladeSE/` entry.
+pub fn is_game_root_archive(entries: Vec<str>) -> bool {
+    for e in entries {
+        if e == SENTRY_DLL || e.starts_with("mods/") && e.starts_with("mods/DefiladeSE/") {
+            return true
+        }
+    }
+    false
+}
+
+/// First path segment of a zip entry, or "" for a root-level file.
+pub fn top_segment(entry: str) -> str {
+    let at = std.text.find(entry, "/") ?? return ""
+    entry[..at].clone()
+}
+
+/// Decide the install shape for an archive. Standard mods keep a single top
+/// folder, or get one named after the mod when the archive is flat.
+pub fn classify(entries: Vec<str>, mod_name: str) -> InstallKind {
+    if is_game_root_archive(entries) { return .GameRoot }
+    let tops: Vec<str> = []
+    for e in entries {
+        let t = top_segment(e)
+        if !t.is_empty() && !tops.contains(t) { tops.push(t) }
+    }
+    if tops.len() == 1 && !entries.any(|e| top_segment(e).is_empty()) {
+        return .Standard { folder: tops[0].clone() }
+    }
+    if tops.len() == 1 {
+        return .Standard { folder: tops[0].clone() }
+    }
+    .Standard { folder: sanitize_folder(mod_name) }
+}
+
+/// Turn a display name into a safe single folder name.
+pub fn sanitize_folder(name: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 { std.text.push_byte(mut out, b) } else { std.text.push_byte(mut out, 95u8) }
+        i += 1
+    }
+    if out.is_empty() { out.push("Mod") }
+    out
+}
+
+/// The destination directory for a standard install.
+pub fn standard_dest(game_root: str, folder: str) -> str {
+    std.path.join(std.path.join(game_root, "mods"), folder)
+}
+
+/// The destination for a game-root entry: `<game>/<entry>`; the DLL is
+/// handled specially by the caller before extraction.
+pub fn game_root_dest(game_root: str, entry: str) -> str {
+    std.path.join(game_root, entry)
+}
+
+/// Backup the original sentry DLL if needed, then return the state the
+/// caller should record. Never overwrites an existing `libsentry_orig.dll`.
+pub fn ensure_dll_backup(game_root: str) -> bool needs { std.sys.Fs } {
+    let orig = std.path.join(game_root, SENTRY_ORIG)
+    if std.sys.Fs.exists(orig) ?? false { return true }
+    let dll = std.path.join(game_root, SENTRY_DLL)
+    if !(std.sys.Fs.exists(dll) ?? false) { return false }
+    std.sys.Fs.rename(dll, orig) ?? return false
+    true
+}
+
+/// What uninstalling a game-root install must do: restore the DLL when a
+/// backup exists, remove the proxy and `mods/DefiladeSE` either way.
+pub fn uninstall_game_root(game_root: str) -> bool needs { std.sys.Fs } {
+    let orig = std.path.join(game_root, SENTRY_ORIG)
+    let dll = std.path.join(game_root, SENTRY_DLL)
+    let folder = std.path.join(std.path.join(game_root, "mods"), DEFILADE_SE_FOLDER)
+    std.sys.Fs.remove_tree(folder) ?? ()
+    std.sys.Fs.remove(dll) ?? ()
+    if std.sys.Fs.exists(orig) ?? false {
+        std.sys.Fs.rename(orig, dll) ?? return false
+        return true
+    }
+    false
+}
+
+/// Uninstall a standard mod by removing exactly its folder.
+pub fn uninstall_standard(game_root: str, folder: str) -> bool needs { std.sys.Fs } {
+    let dest = standard_dest(game_root, folder)
+    std.sys.Fs.remove_tree(dest) ?? return false
+    true
+}
+
+/// Install a zip archive file. Standard archives extract under
+/// `<game>/mods/<folder>`; game-root archives extract under `<game>`, with
+/// the DLL backup rule applied first. Returns the install kind for the registry.
+pub fn install_zip(game_root: str, zip_path: str, mod_name: str) -> Result<InstallKind, InstallError> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(zip_path)?
+    } catch {
+        err => return .Err(.Io { detail: "cannot read zip file" }),
+    }
+    let archive = try {
+        zip.Archive.from_bytes(bytes.view_of())?
+    } catch {
+        err => return .Err(.BadArchive { detail: "zip parse failed" }),
+    }
+    let entries: Vec<str> = []
+    for e in archive.entries() { entries.push(e.path.clone()) }
+    for e in entries {
+        if !safe_entry(e) { return .Err(.UnsafePath { entry: e.clone() }) }
+    }
+    let kind = classify(entries, mod_name)
+    match kind {
+        .GameRoot => {
+            ensure_dll_backup(game_root)
+        },
+        .Standard { folder } => {
+            let dest = standard_dest(game_root, folder)
+            std.sys.Fs.remove_tree(dest) ?? ()
+            std.sys.Fs.make_dir_all(dest) ?? return .Err(.Io { detail: "cannot create mod folder" })
+        },
+    }
+    let i: u64 = 0
+    for entry in entries {
+        let index = i
+        i += 1
+        if entry.ends_with("/") { continue }
+        let data = try {
+            zip.Archive.bytes_at(archive, index, zip.Options.default())?
+        } catch {
+            _ => return .Err(.BadArchive { detail: "entry decode failed" }),
+        }
+        let target = match kind {
+            .Standard { folder } => {
+                let rel = strip_top(entry, folder)
+                std.path.join(standard_dest(game_root, folder), rel)
+            },
+            .GameRoot => {
+                if entry == SENTRY_DLL { std.path.join(game_root, SENTRY_DLL) } else { game_root_dest(game_root, entry) }
+            },
+        }
+        let parent = std.path.parent(target) ?? return .Err(.BadLayout { detail: "entry has no parent" })
+        std.sys.Fs.make_dir_all(parent) ?? return .Err(.Io { detail: "cannot create directories" })
+        std.sys.Fs.write(target, data) ?? return .Err(.Io { detail: "cannot write entry" })
+    }
+    .Ok(kind)
+}
+
+pub fn strip_top(entry: str, folder: str) -> str {
+    let prefix: str = "${folder}/"
+    if entry.starts_with(prefix) { entry[prefix.len()..].clone() } else { entry.clone() }
+}
+
+/// Install a bare `.pck` file into `<game>/mods/<folder>/` as its own folder.
+pub fn install_pck(game_root: str, pck_path: str, mod_name: str) -> Result<InstallKind, InstallError> needs { std.sys.Fs } {
+    let folder = sanitize_folder(mod_name)
+    let dest = standard_dest(game_root, folder)
+    std.sys.Fs.make_dir_all(dest) ?? return .Err(.Io { detail: "cannot create mod folder" })
+    let bytes = try {
+        std.sys.Fs.read(pck_path)?
+    } catch {
+        _ => return .Err(.Io { detail: "cannot read pck file" }),
+    }
+    let name = std.path.file_name(pck_path) ?? "mod.pck"
+    std.sys.Fs.write(std.path.join(dest, name), bytes) ?? return .Err(.Io { detail: "cannot write pck file" })
+    .Ok(.Standard { folder })
+}
+
+/// Install from a downloaded file, dispatching on extension.
+pub fn install_file(game_root: str, file_path: str, mod_name: str) -> Result<InstallKind, InstallError> needs { std.sys.Fs } {
+    let lower = std.text.lower(file_path)
+    if lower.ends_with(".zip") { return install_zip(game_root, file_path, mod_name) }
+    if lower.ends_with(".pck") { return install_pck(game_root, file_path, mod_name) }
+    .Err(.UnknownFormat { detail: file_path.clone() })
+}

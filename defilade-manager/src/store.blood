@@ -1,0 +1,95 @@
+/// Local storage for the Defilade Mod Manager: the player's config and the
+/// install registry, kept in a `data/` folder next to the executable
+/// (ADR 0003). The game folder is never used for manager files.
+namespace manager
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Config {
+    pub api_key: str = "",
+    pub game_root: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RegistryEntry {
+    pub mod_id: u64,
+    pub name: str,
+    pub kind: str,
+    pub folder: str,
+    pub version: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Registry {
+    pub entries: Vec<RegistryEntry> = [],
+}
+
+/// Folder that holds config.json and registry.json. Falls back to the
+/// current directory when the executable path is unavailable.
+pub fn data_dir() -> str needs { std.sys.Process } {
+    let self_path = std.sys.Process.self_path() ?? ""
+    if self_path.is_empty() { return "data" }
+    let parent = std.path.parent(self_path) ?? "."
+    std.path.join(parent, "data")
+}
+
+pub fn config_path() -> str needs { std.sys.Process } {
+    std.path.join(data_dir(), "config.json")
+}
+
+pub fn registry_path() -> str needs { std.sys.Process } {
+    std.path.join(data_dir(), "registry.json")
+}
+
+pub fn load_config() -> Config needs { std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text(config_path()) ?? return Config {}
+    std.json.decode<Config>(text) ?? Config {}
+}
+
+pub fn save_config(config: Config) -> bool needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(data_dir()) ?? return false
+    std.sys.write_text(config_path(), std.json.encode(config)) ?? return false
+    true
+}
+
+pub fn load_registry() -> Registry needs { std.sys.Fs, std.sys.Process } {
+    let text = std.sys.Fs.read_text(registry_path()) ?? return Registry {}
+    std.json.decode<Registry>(text) ?? Registry {}
+}
+
+pub fn save_registry(registry: Registry) -> bool needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(data_dir()) ?? return false
+    std.sys.write_text(registry_path(), std.json.encode(registry)) ?? return false
+    true
+}
+
+/// Record (or replace) the entry for a mod by id.
+pub fn upsert(registry: Registry, move entry: RegistryEntry) -> Registry {
+    let entries: Vec<RegistryEntry> = []
+    for e in registry.entries {
+        if e.mod_id != entry.mod_id { entries.push(e.clone()) }
+    }
+    entries.push(move entry)
+    Registry { entries }
+}
+
+/// Remove the entry for a mod by id.
+pub fn remove_entry(registry: Registry, mod_id: u64) -> Registry {
+    let entries: Vec<RegistryEntry> = []
+    for e in registry.entries {
+        if e.mod_id != mod_id { entries.push(e.clone()) }
+    }
+    Registry { entries }
+}
+
+/// Look up a registry entry by mod id.
+pub fn find_entry(registry: Registry, mod_id: u64) -> Option<RegistryEntry> {
+    for e in registry.entries {
+        if e.mod_id == mod_id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// Whether the registry says DefiladeSE (mod #3) is installed.
+pub fn defiladese_installed(registry: Registry) -> bool {
+    find_entry(registry, 3u64).is_some()
+}

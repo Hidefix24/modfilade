@@ -1,18 +1,352 @@
+/// Defilade Mod Manager entry point: one window, Nexus search + install.
 namespace manager
 
-@derive(Copy, Eq) pub enum Msg { Flip }
-@derive(Copy) pub struct Prefs { checked: bool = false }
-
-fn draw(s: Prefs, mut v: ui.View<Msg>) {
-    v.col("s", ui.Box { gap: 8.0 }) { mut v => ui.kit.switch(mut v, "s", "On", s.checked, Msg.Flip, .Dark) }
+pub enum Msg {
+    SetApiKey { value: str }
+    SetGameRoot { value: str }
+    SearchTyped { value: str }
+    SearchDebounce { query: str, generation: u64 }
+    SearchDone { results: Vec<SearchMod>, generation: u64 }
+    SelectMod { id: u64, name: str }
+    FilesDone { files: Vec<ModFileVersion> }
+    SelectFile { id: u64, name: str }
+    VersionsDone { versions: Vec<ModFileVersion> }
+    InstallVersion { version: ModFileVersion, mod_id: u64, mod_name: str }
+    InstallFile { path: str, mod_id: u64, mod_name: str }
+    InstallDone { message: str }
+    Uninstall { folder: str, mod_id: u64 }
+    LaunchGame
+    OpenModPage { mod_id: u64 }
+    RefreshInstalled
+    Noop
 }
 
-fn on(mut s: Prefs, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg { Msg.Flip => s.checked = !s.checked }
+pub struct InstalledItem {
+    pub name: str
+    pub folder: str
 }
+
+pub struct App {
+    api_key: str = ""
+    game_root: str = ""
+    search: str = ""
+    results: Vec<SearchMod> = []
+    files: Vec<ModFileVersion> = []
+    versions: Vec<ModFileVersion> = []
+    installed: Vec<InstalledItem> = []
+    selected_mod_id: u64 = 0
+    selected_mod_name: str = ""
+    status: str = ""
+    busy: bool = false
+    generation: u64 = 0
+}
+
+priv fn send_change(move change: ui.FieldChange) -> Msg { .Noop }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        ui.app.run("Probe", 320.0, 200.0, Prefs {}, draw, on)
+    provide { http.Client.Host, ui.WindowHost } {
+        let config = load_config()
+        let initial = App {
+            api_key: config.api_key,
+            game_root: config.game_root,
+            search: "",
+            results: [],
+            files: [],
+            versions: [],
+            installed: [],
+            selected_mod_id: 0,
+            selected_mod_name: "",
+            status: "Welcome. Set your Nexus API key, then search for a mod.",
+            busy: false,
+            generation: 0,
+        }
+        ui.app.run("Defilade Mod Manager", 900.0, 640.0, initial, draw, on)
+    }
+}
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let th = ui.tokens.Theme.Dark
+    let root_st = v.style(ui.Style.plain().with_pad(ui.Insets.all(16.0)))
+    v.col("root", ui.Box { gap: 14.0, style: root_st }, |mut v| {
+        ui.kit.card_titled(mut v, "settings", "Connection", "Your key stays on this PC", .Default, th, |mut v| {
+            v.row("settings_row", ui.Box { h: .Hug, gap: 10.0 }, |mut v| {
+                v.field("api_key", "Nexus API key", s.api_key, ui.FieldSpec {}, |move value| .SetApiKey { value })
+                v.field("game_root", "Game folder", s.game_root, ui.FieldSpec {}, |move value| .SetGameRoot { value })
+            })
+            if s.api_key.is_empty() {
+                ui.kit.callout(mut v, "key_hint", .Warn, "No API key yet", "Search works without a key, but downloads need one. Get it free on Nexus under your account: API access.", th)
+            }
+        })
+        ui.kit.card_titled(mut v, "search", "Search mods", "Type at least 3 letters", .Default, th, |mut v| {
+            v.field("search", "Search mods (3+ letters)", s.search, ui.FieldSpec {}, |move value| .SearchTyped { value })
+            if s.busy {
+                v.text("busy", "Working...", ui.StyleId.none())
+            }
+            if s.results.len() == 0 && s.search.len() >= 3u64 && !s.busy {
+                v.text("empty_results", "No results yet.", ui.StyleId.none())
+            }
+            v.scroll("results", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+                for r in s.results {
+                    let label: str = "${r.name} (v${r.version}) - ${r.downloads} downloads"
+                    ui.kit.card_toned(mut v, "result_${r.game_scoped_id}", .Subtle, th, |mut v| {
+                        v.row("result_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("name", label, ui.StyleId.none())
+                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                            ui.kit.button(mut v, "select_${r.game_scoped_id}", "Details", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, th, .SelectMod { id: parse_u64(r.game_scoped_id), name: r.name.clone() })
+                        })
+                    })
+                }
+            })
+        })
+        if s.selected_mod_name != "" {
+            ui.kit.card_titled(mut v, "files", "Files for ${s.selected_mod_name}", "", .Default, th, |mut v| {
+                if s.files.len() == 0 {
+                    v.text("no_files", "Loading...", ui.StyleId.none())
+                }
+                for f in s.files {
+                    let label: str = "v${f.version} - ${f.file_name} (${f.file_size} bytes)"
+                    ui.kit.card_toned(mut v, "file_${f.id}", .Subtle, th, |mut v| {
+                        v.row("file_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("name", label, ui.StyleId.none())
+                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                            ui.kit.button(mut v, "versions_${f.id}", "Versions", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, th, .SelectFile { id: f.id, name: f.file_name.clone() })
+                        })
+                    })
+                }
+            })
+        }
+        if s.versions.len() > 0 {
+            ui.kit.card_titled(mut v, "versions", "Versions", "Pick one to install", .Default, th, |mut v| {
+                for ver in s.versions {
+                    let label: str = "v${ver.version} - ${ver.file_name} (${ver.file_size} bytes)"
+                    ui.kit.card_toned(mut v, "version_${ver.id}", .Subtle, th, |mut v| {
+                        v.row("version_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("name", label, ui.StyleId.none())
+                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                            ui.kit.button(mut v, "install_${ver.id}", "Install", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, th, .InstallVersion { version: ver.clone(), mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
+                        })
+                    })
+                }
+            })
+        }
+        ui.kit.card_titled(mut v, "installed", "Installed mods", "Folders found in mods/", .Default, th, |mut v| {
+            if s.installed.len() == 0 {
+                v.text("no_installed", "Nothing installed yet. Search and install a mod above.", ui.StyleId.none())
+            }
+            v.scroll("installed_list", ui.Box { h: .Hug, gap: 6.0 }, |mut v| {
+                for item in s.installed {
+                    ui.kit.card_toned(mut v, "installed_${item.folder}", .Subtle, th, |mut v| {
+                        v.row("installed_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("name", item.name.clone(), ui.StyleId.none())
+                            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
+                            ui.kit.button(mut v, "uninstall_${item.folder}", "Uninstall", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, th, .Uninstall { folder: item.folder.clone(), mod_id: 0 })
+                        })
+                    })
+                }
+            })
+        })
+        v.row("actions", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+            ui.kit.button(mut v, "launch", "Launch Defilade", ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: s.busy }, th, .LaunchGame)
+            ui.kit.button(mut v, "refresh", "Refresh installed", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, th, .RefreshInstalled)
+        })
+        if !s.status.is_empty() {
+            ui.kit.callout(mut v, "status", .Info, "Status", s.status, th)
+        }
+    })
+}
+
+priv fn parse_u64(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0
+}
+
+priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Client, std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .SetApiKey { value } => {
+            s.api_key = value.clone()
+            s.status = "API key saved locally."
+            let _ = save_config(Config { api_key: value.clone(), game_root: s.game_root.clone() })
+        },
+        .SetGameRoot { value } => {
+            s.game_root = value.clone()
+            s.status = "Game folder updated."
+            let _ = save_config(Config { api_key: s.api_key.clone(), game_root: value.clone() })
+        },
+        .SearchTyped { value } => {
+            s.search = value.clone()
+            if value.len() >= 3u64 {
+                s.generation += 1
+                cmds.after(std.time.millis(350), .SearchDebounce { query: value.clone(), generation: s.generation })
+            } else {
+                s.results = []
+            }
+        },
+        .SearchDebounce { query, generation } => {
+            if generation != s.generation { return }
+            s.busy = true
+            s.status = "Searching Nexus..."
+            let results = try {
+                search(query, s.api_key.clone())?
+            } catch {
+                err => {
+                    s.busy = false
+                    s.status = describe_nexus(err)
+                    return
+                }
+            }
+            s.busy = false
+            s.status = "${results.len()} result(s) for \"${query}\"."
+            s.results = results
+        },
+        .SelectMod { id, name } => {
+            s.selected_mod_id = id
+            s.selected_mod_name = name.clone()
+            s.files = []
+            s.versions = []
+            s.busy = true
+            s.status = "Loading details for ${name}..."
+            let detail = try {
+                mod_detail(id, s.api_key.clone())?
+            } catch {
+                err => {
+                    s.busy = false
+                    s.status = describe_nexus(err)
+                    return
+                }
+            }
+            s.busy = false
+            let main_version = ModFileVersion {
+                id: parse_u64(detail.main_file_version.id),
+                game_scoped_id: parse_u64(detail.main_file_version.game_scoped_id),
+                version: detail.version.clone(),
+                file_name: "main file",
+                file_size: 0,
+                is_primary: true,
+            }
+            s.files = [main_version]
+            s.status = "Primary file for ${name}: game_scoped_id ${detail.main_file_version.game_scoped_id}."
+        },
+        .SelectFile { id, name } => {
+            s.busy = true
+            s.status = "Loading versions..."
+            let versions = try {
+                file_versions(id, s.api_key.clone())?
+            } catch {
+                err => {
+                    s.busy = false
+                    s.status = describe_nexus(err)
+                    return
+                }
+            }
+            s.busy = false
+            s.status = "${versions.len()} version(s) for ${name}."
+            s.versions = versions
+        },
+        .InstallVersion { version, mod_id, mod_name } => {
+            s.busy = true
+            s.status = "Downloading ${version.file_name}..."
+            let link = try {
+                download_link(version.game_scoped_id, s.api_key.clone())?
+            } catch {
+                err => {
+                    s.busy = false
+                    s.status = describe_nexus(err)
+                    return
+                }
+            }
+            let dest = std.path.join(data_dir(), "download.zip")
+            try {
+                download_to_file(link, dest)?
+            } catch {
+                err => {
+                    s.busy = false
+                    s.status = "Download failed: check your connection and retry."
+                    return
+                }
+            }
+            let result = install_file(s.game_root.clone(), dest, mod_name)
+            s.busy = false
+            match result {
+                .Ok(kind) => {
+                    let folder = match kind {
+                        .Standard { folder } => folder.clone(),
+                        .GameRoot => DEFILADE_SE_FOLDER.clone(),
+                    }
+                    let reg = load_registry()
+                    let _ = save_registry(upsert(reg, RegistryEntry { mod_id, name: mod_name.clone(), kind: "standard", folder, version: version.version.clone() }))
+                    s.status = "Installed ${mod_name} (${version.version})."
+                },
+                .Err(err) => s.status = describe_install(err),
+            }
+            refresh_installed(mut s)
+        },
+        .InstallFile { path, mod_id, mod_name } => {
+            let result = install_file(s.game_root.clone(), path, mod_name)
+            match result {
+                .Ok(kind) => {
+                    let folder = match kind {
+                        .Standard { folder } => folder.clone(),
+                        .GameRoot => DEFILADE_SE_FOLDER.clone(),
+                    }
+                    let reg = load_registry()
+                    let _ = save_registry(upsert(reg, RegistryEntry { mod_id, name: mod_name.clone(), kind: "standard", folder, version: "" }))
+                    s.status = "Imported ${mod_name}."
+                },
+                .Err(err) => s.status = describe_install(err),
+            }
+            refresh_installed(mut s)
+        },
+        .Uninstall { folder, mod_id } => {
+            let reg = load_registry()
+            let entry = find_entry(reg, mod_id) ?? RegistryEntry { mod_id: 0, name: folder.clone(), kind: "standard", folder: folder.clone(), version: "" }
+            if entry.kind == "game_root" || folder == DEFILADE_SE_FOLDER {
+                if uninstall_game_root(s.game_root.clone()) {
+                    s.status = "DefiladeSE removed and original DLL restored."
+                } else {
+                    s.status = "DefiladeSE folder removed; run Steam file-integrity check to restore the DLL."
+                }
+            } else {
+                if uninstall_standard(s.game_root.clone(), folder) {
+                    s.status = "Uninstalled ${folder}."
+                } else {
+                    s.status = "Could not uninstall ${folder}."
+                }
+            }
+            let _ = save_registry(remove_entry(reg, mod_id))
+            refresh_installed(mut s)
+        },
+        .LaunchGame => {
+            if s.busy {
+                s.status = "Wait for the current download/install to finish."
+                return
+            }
+            let exe = std.path.join(s.game_root.clone(), "Defilade.exe")
+            let cmd = std.sys.command(exe)
+            cmd.cwd = s.game_root.clone()
+            let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+            s.status = "Launching Defilade..."
+        },
+        .OpenModPage { mod_id } => {
+            let url = "https://www.nexusmods.com/games/${GAME_DOMAIN}/mods/${mod_id}"
+            let cmd = std.sys.command("cmd")
+            std.sys.arg(mut cmd, "/c")
+            std.sys.arg(mut cmd, "start")
+            std.sys.arg(mut cmd, "")
+            std.sys.arg(mut cmd, url)
+            let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+            s.status = "Opened Nexus page. Download the file, then use Import."
+        },
+        .RefreshInstalled => refresh_installed(mut s),
+        _ => {},
+    }
+}
+
+priv fn refresh_installed(mut s: App) needs { std.sys.Fs } {
+    let mods = std.path.join(s.game_root, "mods")
+    let listing = std.sys.Fs.list(mods) ?? return
+    s.installed = []
+    for entry in listing {
+        if entry.kind == .Dir {
+            s.installed.push(InstalledItem { name: entry.name.clone(), folder: entry.name.clone() })
+        }
     }
 }

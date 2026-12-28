@@ -26,10 +26,12 @@ pub fn parse_vdf_path(text: str) -> Option<str> {
 pub fn steam_libraries(vdf_path: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let text = std.sys.Fs.read_text(vdf_path) ?? return out
+    let needle: str = "\"path\""
     let rest: str = text.clone()
     loop {
         let found = parse_vdf_path(rest) ?? break
-        rest = rest[std.text.find(rest, "\"path\"")? + 6..].clone()
+        let at = std.text.find(rest, needle) ?? break
+        rest = rest[at + needle.len()..].clone()
         out.push(found)
     }
     out

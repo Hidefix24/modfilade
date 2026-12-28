@@ -1,0 +1,101 @@
+/// Nexus Mods v3 response types for the Defilade Mod Manager.
+/// Shapes match the live API (verified 2026-12-28): every response wraps
+/// payloads in `data`, ids are strings, nested `author`/`category` objects.
+/// Unknown fields are ignored by the decoder.
+namespace manager
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchAuthor {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchCategory {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchMod {
+    pub id: str,
+    pub game_scoped_id: str,
+    pub name: str,
+    pub summary: str,
+    pub version: str,
+    pub author: SearchAuthor,
+    pub category: SearchCategory,
+    pub endorsements: u64,
+    pub downloads: u64,
+    pub game_scoped_id_int: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchData {
+    pub mods: Vec<SearchMod>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchResponse {
+    pub data: SearchData,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModMainFileVersion {
+    pub id: str,
+    pub game_scoped_id: str,
+    pub is_primary: bool,
+    pub supports_mod_managers: bool,
+    pub count: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModStats {
+    pub downloads: u64,
+    pub endorsements: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModDetailData {
+    pub id: str,
+    pub game_scoped_id: str,
+    pub name: str,
+    pub version: str,
+    pub author: str,
+    pub stats: ModStats,
+    pub main_file_version: ModMainFileVersion,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModDetailResponse {
+    pub data: ModDetailData,
+}
+
+/// One downloadable version of a mod file. `game_scoped_id` is the id used
+/// by the download-link endpoint; it is the version's id, not the mod's or file's.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModFileVersion {
+    pub id: u64,
+    pub game_scoped_id: u64,
+    pub version: str,
+    pub file_name: str,
+    pub file_size: u64,
+    pub is_primary: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModFileVersionsResponse {
+    pub versions: Vec<ModFileVersion>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DownloadLink {
+    pub url: str,
+    pub domain_name: str,
+    pub file_name: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DownloadLinksResponse {
+    pub links: Vec<DownloadLink>,
+}
