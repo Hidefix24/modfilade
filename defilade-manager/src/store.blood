@@ -7,6 +7,7 @@ namespace manager
 pub struct Config {
     pub api_key: str = "",
     pub game_root: str = "",
+    pub watch_folder: str = "",
 }
 
 @derive(std.Eq, std.Show, std.Json)

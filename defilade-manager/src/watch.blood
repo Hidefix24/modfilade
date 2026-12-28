@@ -1,0 +1,98 @@
+/// Auto-detect a file the player downloads from the Nexus website.
+///
+/// When a download is blocked by Nexus, the manager opens the mod page.
+/// Before that, it takes a snapshot of the watch folder (usually Downloads).
+/// A timer then looks for a *new* .zip/.pck file that is no longer growing
+/// (same size and modification time across two polls), and installs it. Files
+/// that were already there are never picked up, and in-progress downloads
+/// (`.crdownload` / `.part`) are ignored.
+namespace manager
+
+pub struct WatchFile {
+    pub name: str
+    pub len: u64
+    pub modified_ns: i64
+}
+
+/// One entry of a folder snapshot: only regular files with a size/mtime.
+pub fn snapshot(dir: str) -> Vec<WatchFile> needs { std.sys.Fs } {
+    let listing = std.sys.Fs.list(dir) ?? return []
+    let out: Vec<WatchFile> = []
+    for entry in listing {
+        if entry.kind != .File { continue }
+        let path = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.stat(path) ?? continue
+        out.push(WatchFile { name: entry.name.clone(), len: st.len, modified_ns: st.modified.ns })
+    }
+    out
+}
+
+/// The watch folder: the player's config, falling back to `~/Downloads`.
+pub fn watch_folder(config: Config) -> str needs { std.sys.Env } {
+    if !config.watch_folder.is_empty() { return config.watch_folder.clone() }
+    let home = std.sys.home_dir() ?? ""
+    if home.is_empty() { return "" }
+    std.path.join(home, "Downloads")
+}
+
+/// Names that are worth installing.
+pub fn is_installable(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".zip") || lower.ends_with(".pck")
+}
+
+/// Names that are still downloading (partial downloads must be ignored).
+pub fn is_partial(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".crdownload") || lower.ends_with(".part") || lower.ends_with(".download")
+}
+
+pub fn find_in_snapshot(snapshot: Vec<WatchFile>, name: str) -> Option<WatchFile> {
+    for f in snapshot {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Files present in `now` but absent from `before`, excluding partial
+/// downloads. Already-present files are never returned.
+pub fn new_installable(before: Vec<WatchFile>, now: Vec<WatchFile>) -> Vec<WatchFile> {
+    let out: Vec<WatchFile> = []
+    for f in now {
+        if is_partial(f.name) || !is_installable(f.name) { continue }
+        if find_in_snapshot(before, f.name).is_none() { out.push(f.clone()) }
+    }
+    out
+}
+
+/// A file counts as finished only when two consecutive polls agree on both
+/// size and modification time.
+pub fn stable(prev: Option<WatchFile>, now: Option<WatchFile>) -> bool {
+    match (prev, now) {
+        (.Some(p), .Some(n)) => p.len == n.len && p.modified_ns == n.modified_ns,
+        _ => false,
+    }
+}
+
+test "new_installable returns only new files" {
+    let before: Vec<WatchFile> = [WatchFile { name: "old.zip", len: 10, modified_ns: 1 }]
+    let now: Vec<WatchFile> = [WatchFile { name: "old.zip", len: 10, modified_ns: 1 }, WatchFile { name: "new.zip", len: 20, modified_ns: 2 }]
+    let found = new_installable(before, now)
+    assert(found.len() == 1)
+    assert(found[0].name == "new.zip")
+}
+
+test "new_installable ignores partial and non-installable" {
+    let now: Vec<WatchFile> = [WatchFile { name: "x.crdownload", len: 1, modified_ns: 1 }, WatchFile { name: "notes.txt", len: 1, modified_ns: 1 }]
+    let found = new_installable([], now)
+    assert(found.len() == 0)
+}
+
+test "stable requires matching size and mtime" {
+    let a: Option<WatchFile> = .Some(WatchFile { name: "x.zip", len: 42, modified_ns: 100 })
+    let b: Option<WatchFile> = .Some(WatchFile { name: "x.zip", len: 42, modified_ns: 100 })
+    assert(stable(a, b))
+    let growing: Option<WatchFile> = .Some(WatchFile { name: "x.zip", len: 43, modified_ns: 100 })
+    assert(!stable(a, growing))
+    assert(!stable(.None, b))
+}

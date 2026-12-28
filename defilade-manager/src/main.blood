@@ -4,6 +4,7 @@ namespace manager
 pub enum Msg {
     SetApiKey { value: str }
     SetGameRoot { value: str }
+    SetWatchFolder { value: str }
     SearchTyped { value: str }
     SearchDebounce { query: str, generation: u64 }
     SearchDone { results: Vec<SearchMod>, generation: u64 }
@@ -16,6 +17,8 @@ pub enum Msg {
     InstallDone { message: str }
     Uninstall { folder: str, mod_id: u64 }
     LaunchGame
+    WatchDownloads { mod_id: u64, mod_name: str, folder: str, attempts: u64 }
+    WatchFound { path: str, mod_id: u64, mod_name: str }
     OpenModPage { mod_id: u64 }
     RefreshInstalled
     Noop
@@ -29,6 +32,7 @@ pub struct InstalledItem {
 pub struct App {
     api_key: str = ""
     game_root: str = ""
+    watch_folder: str = ""
     search: str = ""
     results: Vec<SearchMod> = []
     files: Vec<ModFileVersion> = []
@@ -36,6 +40,8 @@ pub struct App {
     installed: Vec<InstalledItem> = []
     selected_mod_id: u64 = 0
     selected_mod_name: str = ""
+    watch_baseline: Vec<WatchFile> = []
+    watch_prev: Vec<WatchFile> = []
     status: str = ""
     busy: bool = false
     generation: u64 = 0
@@ -44,11 +50,12 @@ pub struct App {
 priv fn send_change(move change: ui.FieldChange) -> Msg { .Noop }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, ui.WindowHost } {
+        provide { http.Client.Host, ui.WindowHost } {
         let config = load_config()
         let initial = App {
             api_key: config.api_key,
             game_root: config.game_root,
+            watch_folder: config.watch_folder,
             search: "",
             results: [],
             files: [],
@@ -56,6 +63,8 @@ pub fn main() -> u8 {
             installed: [],
             selected_mod_id: 0,
             selected_mod_name: "",
+            watch_baseline: [],
+            watch_prev: [],
             status: "Welcome. Set your Nexus API key, then search for a mod.",
             busy: false,
             generation: 0,
@@ -120,6 +129,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 v.field("api_key", "Nexus API key", s.api_key, ui.FieldSpec {}, |move value| .SetApiKey { value })
                 v.field("game_root", "Game folder", s.game_root, ui.FieldSpec {}, |move value| .SetGameRoot { value })
             })
+            v.field("watch_folder", "Watch folder (Downloads)", s.watch_folder, ui.FieldSpec {}, |move value| .SetWatchFolder { value })
             if s.api_key.is_empty() {
                 v.col("key_hint", ui.Box { gap: 2.0, style: panel_st(mut v, col(0x2a2410, 0.9), warn) }, |mut v| {
                     v.text("t", "NO API KEY YET", sub_st(mut v, warn))
@@ -155,6 +165,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 v.text("hint", "Download is free-account blocked (403). Open the Nexus page, download the file, then import it below.", sub_st(mut v, muted))
                 v.row("import_row", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
                     v.button_styled("open_page", "OPEN NEXUS PAGE", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .OpenModPage { mod_id: s.selected_mod_id })
+                    v.button_styled("watch_page", "DOWNLOAD & AUTO-INSTALL", hud_button_st(mut v, col(0x2e3a1e, 1.0), olive, olive_dim), .WatchDownloads { mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone(), folder: "", attempts: 0 })
                     v.field("import_path", "Path to downloaded .zip or .pck", "", ui.FieldSpec {}, |move value| .InstallFile { path: value, mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
                 })
                 if s.files.len() == 0 {
@@ -221,17 +232,22 @@ priv fn parse_u64(text: str) -> u64 {
     std.num.parse_u64(text) ?? 0
 }
 
-priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Client, std.sys.Fs, std.sys.Process } {
+priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Env } {
     match move msg {
         .SetApiKey { value } => {
             s.api_key = value.clone()
             s.status = "API key saved locally."
-            let _ = save_config(Config { api_key: value.clone(), game_root: s.game_root.clone() })
+            let _ = save_config(Config { api_key: value.clone(), game_root: s.game_root.clone(), watch_folder: s.watch_folder.clone() })
         },
         .SetGameRoot { value } => {
             s.game_root = value.clone()
             s.status = "Game folder updated."
-            let _ = save_config(Config { api_key: s.api_key.clone(), game_root: value.clone() })
+            let _ = save_config(Config { api_key: s.api_key.clone(), game_root: value.clone(), watch_folder: s.watch_folder.clone() })
+        },
+        .SetWatchFolder { value } => {
+            s.watch_folder = value.clone()
+            s.status = "Watch folder updated."
+            let _ = save_config(Config { api_key: s.api_key.clone(), game_root: s.game_root.clone(), watch_folder: value.clone() })
         },
         .SearchTyped { value } => {
             s.search = value.clone()
@@ -390,18 +406,71 @@ priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Clien
             s.status = "Launching Defilade..."
         },
         .OpenModPage { mod_id } => {
-            let url = "https://www.nexusmods.com/games/${GAME_DOMAIN}/mods/${mod_id}"
-            let cmd = std.sys.command("cmd")
-            std.sys.arg(mut cmd, "/c")
-            std.sys.arg(mut cmd, "start")
-            std.sys.arg(mut cmd, "")
-            std.sys.arg(mut cmd, url)
-            let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+            open_url("https://www.nexusmods.com/games/${GAME_DOMAIN}/mods/${mod_id}")
             s.status = "Opened Nexus page. Download the file, then use Import."
+        },
+        .WatchDownloads { mod_id, mod_name, folder, attempts } => {
+            if attempts == 0 {
+                // Snapshot first: files already present must never be picked up.
+                let dir = watch_folder(Config { api_key: "", game_root: "", watch_folder: s.watch_folder.clone() })
+                if dir.is_empty() {
+                    s.status = "No watch folder: set one above (usually your Downloads folder)."
+                    return
+                }
+                s.watch_baseline = snapshot(dir)
+                s.watch_prev = s.watch_baseline.clone()
+                s.status = "Watching ${dir}. Download the file on Nexus and it will be installed automatically."
+                open_url("https://www.nexusmods.com/games/${GAME_DOMAIN}/mods/${mod_id}")
+                cmds.after(std.time.seconds(2), .WatchDownloads { mod_id, mod_name: mod_name.clone(), folder: folder.clone(), attempts: 1 })
+                return
+            }
+            if attempts > 60 {
+                s.status = "Still waiting: no new download appeared in the watch folder."
+                return
+            }
+            let dir = watch_folder(Config { api_key: "", game_root: "", watch_folder: s.watch_folder.clone() })
+            if dir.is_empty() { return }
+            let now = snapshot(dir)
+            for candidate in new_installable(s.watch_baseline, now) {
+                let prev = find_in_snapshot(s.watch_prev, candidate.name)
+                if stable(prev, .Some(candidate.clone())) {
+                    s.status = "Found ${candidate.name} - installing ${mod_name}..."
+                    cmds.after(std.time.millis(1), .WatchFound { path: std.path.join(dir, candidate.name), mod_id, mod_name: mod_name.clone() })
+                    return
+                }
+            }
+            s.watch_prev = now.clone()
+            cmds.after(std.time.seconds(2), .WatchDownloads { mod_id, mod_name: mod_name.clone(), folder: folder.clone(), attempts: attempts + 1 })
+        },
+        .WatchFound { path, mod_id, mod_name } => {
+            let result = install_file(s.game_root.clone(), path, mod_name)
+            match result {
+                .Ok(kind) => {
+                    let folder = match kind {
+                        .Standard { folder } => folder.clone(),
+                        .GameRoot => DEFILADE_SE_FOLDER.clone(),
+                    }
+                    let reg = load_registry()
+                    let _ = save_registry(upsert(reg, RegistryEntry { mod_id, name: mod_name.clone(), kind: "standard", folder, version: "" }))
+                    s.status = "Auto-installed ${mod_name} from the downloaded file."
+                },
+                .Err(err) => s.status = describe_install(err),
+            }
+            refresh_installed(mut s)
         },
         .RefreshInstalled => refresh_installed(mut s),
         _ => {},
     }
+}
+
+/// Open a URL in the default browser (background: no window is focused).
+priv fn open_url(url: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd")
+    std.sys.arg(mut cmd, "/c")
+    std.sys.arg(mut cmd, "start")
+    std.sys.arg(mut cmd, "")
+    std.sys.arg(mut cmd, url)
+    let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
 }
 
 priv fn refresh_installed(mut s: App) needs { std.sys.Fs } {
