@@ -17,6 +17,8 @@ pub enum Msg {
     InstallDone { message: str }
     Uninstall { folder: str, mod_id: u64 }
     LaunchGame
+    BrowseGameRoot
+    BrowseWatchFolder
     WatchDownloads { mod_id: u64, mod_name: str, folder: str, attempts: u64 }
     WatchFound { path: str, mod_id: u64, mod_name: str }
     OpenModPage { mod_id: u64 }
@@ -104,16 +106,24 @@ priv fn tok_warn_bg(mut v: ui.View<Msg>) -> ui.Color { col(0x2a2410, 0.95) }
 priv fn tok_danger(mut v: ui.View<Msg>) -> ui.Color { col(0xd84a3a, 1.0) }
 priv fn tok_danger_bg(mut v: ui.View<Msg>) -> ui.Color { col(0x3a1c18, 1.0) }
 
+// Panel with vertical gradient surface and a soft drop shadow: the
+// depth layer of the tactical HUD (flat panels read as a form).
 priv fn panel_st(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId {
-    v.style(ui.Style.plain()
-        .with_bg(bg)
+    let st = ui.Style.plain()
         .with_border(1.0, border)
         .with_pad(ui.Insets.all(12.0))
-        .with_radius(3.0))
+        .with_radius(3.0)
+    st.gradient = .Some(ui.Gradient { from: bg, to: col(0x0e0f11, 1.0), vertical: true, rim_alpha: 0.0 })
+    st.shadow_blur = 14.0
+    st.shadow_dy = 3.0
+    st.shadow_alpha = 0.35
+    v.style(st)
 }
 
 priv fn head_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
-    v.style(ui.Style.plain().with_font(ui.Font.sized(13.0, ui.FACE_SEMIBOLD)).with_color(color))
+    let f = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    f.letter_spacing = 0.8
+    v.style(ui.Style.plain().with_font(f).with_color(color))
 }
 
 priv fn sub_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
@@ -126,6 +136,13 @@ priv fn body_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
 
 priv fn mono_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
     v.style(ui.Style.plain().with_font(ui.Font.sized(11.5, ui.FACE_MONO)).with_color(color))
+}
+
+// Tabular numerals for sizes/counts: digits line up in columns.
+priv fn num_st(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId {
+    let f = ui.Font.sized(12.5, ui.FACE_TABULAR_MONO)
+    f.tabular_digits = true
+    v.style(ui.Style.plain().with_font(f).with_color(color))
 }
 
 // Button with hover/pressed states. `primary` is olive; others are neutral.
@@ -163,18 +180,22 @@ priv fn enter_st(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.Styl
     v.style(ui.Style { fade_enter: true, enter_dy: 6.0, bg: .Some(bg), border: .Some(border), border_w: 1.0, pad: ui.Insets.all(12.0), radius: 3.0 })
 }
 
-// Text-field surface: quiet inset so input rows read as controls, not panels.
+// Text-field surface: inset with a subtle gradient and shadow so input
+// rows read as controls sunk into the panel, not flat boxes.
 priv fn field_spec(mut v: ui.View<Msg>) -> ui.FieldSpec {
-    let st = v.style(ui.Style.plain()
-        .with_bg(col(0x0c0d0f, 1.0))
+    let st = ui.Style.plain()
         .with_border(1.0, col(0x454a54, 1.0))
         .with_pad(ui.Insets.xy(8.0, 6.0))
         .with_radius(3.0)
         .with_font(ui.Font.sized(12.5, ui.FACE_REGULAR))
         .with_color(col(0xe8e6e1, 1.0))
         .with_hover_border(col(0x6b7079, 1.0))
-        .with_pressed_border(col(0x9db05c, 1.0)))
-    ui.FieldSpec { style: st }
+        .with_pressed_border(col(0x9db05c, 1.0))
+    st.gradient = .Some(ui.Gradient { from: col(0x0e0f11, 1.0), to: col(0x090a0c, 1.0), vertical: true, rim_alpha: 0.0 })
+    st.shadow_blur = 6.0
+    st.shadow_dy = 2.0
+    st.shadow_alpha = 0.3
+    ui.FieldSpec { style: v.style(st) }
 }
 
 // Command console: header bar (title, state, launch), then two columns.
@@ -197,7 +218,41 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
     let danger = col(0xd84a3a, 1.0)
     let danger_bg = col(0x3a1c18, 1.0)
     let root_st = v.style(ui.Style.plain().with_bg(bg).with_pad(ui.Insets.all(16.0)))
-    v.col("root", ui.Box { gap: 12.0, style: root_st }, |mut v| {
+    // Full-window backdrop: a slow tactical grid + sweep behind every
+    // panel, so empty space reads as a command table, not a void.
+    v.stack("backdrop", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.canvas("tactical_grid", ui.Size { w: 1024.0, h: 720.0 }, |mut c, t| {
+            let ink = ui.canvas.StrokeStyle.plain(col(0x1c2216, 0.9))
+            let ink_hi = ui.canvas.StrokeStyle.plain(col(0x9db05c, 0.85))
+            let w: f32 = 1024.0
+            let h: f32 = 720.0
+            let i: u64 = 0
+            while i <= 32 {
+                let gx = i.to_f32() * 32.0
+                c.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, h), ink)
+                i += 1
+            }
+            let j: u64 = 0
+            while j <= 22 {
+                let gy = j.to_f32() * 32.0
+                c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(w, gy), ink)
+                j += 1
+            }
+            let phase = (t.ns % 12000000000u64).to_f32() / 12000000000.0
+            let x: f32 = phase * (w + 160.0) - 80.0
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), ink_hi)
+            // Corner ticks: a command-table frame.
+            let tick = ui.canvas.StrokeStyle.plain(col(0x6f8152, 0.9))
+            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(42.0, 12.0), tick)
+            c.line(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(12.0, 42.0), tick)
+            c.line(ui.canvas.Pt.new(w - 42.0, 12.0), ui.canvas.Pt.new(w - 12.0, 12.0), tick)
+            c.line(ui.canvas.Pt.new(w - 12.0, 12.0), ui.canvas.Pt.new(w - 12.0, 42.0), tick)
+            c.line(ui.canvas.Pt.new(12.0, h - 42.0), ui.canvas.Pt.new(12.0, h - 12.0), tick)
+            c.line(ui.canvas.Pt.new(12.0, h - 12.0), ui.canvas.Pt.new(42.0, h - 12.0), tick)
+            c.line(ui.canvas.Pt.new(w - 42.0, h - 12.0), ui.canvas.Pt.new(w - 12.0, h - 12.0), tick)
+            c.line(ui.canvas.Pt.new(w - 12.0, h - 42.0), ui.canvas.Pt.new(w - 12.0, h - 12.0), tick)
+        })
+        v.col("root", ui.Box { gap: 12.0, style: root_st }, |mut v| {
         // Header: title, state chip, launch.
         v.col("header", ui.Box { gap: 0.0, style: panel_st(mut v, panel, line) }, |mut v| {
             v.row("header_row", ui.Box { h: .Hug, gap: 12.0, align: .Center }, |mut v| {
@@ -233,6 +288,10 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                         v.field("api_key", "Nexus API key", s.api_key, field_spec(mut v), |move value| .SetApiKey { value })
                         v.field("game_root", "Game folder", s.game_root, field_spec(mut v), |move value| .SetGameRoot { value })
                     })
+                    v.row("browse_row", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+                        v.button_styled("browse_game", "BROWSE GAME FOLDER", hud_button_st(mut v, panel3, text, line, false), .BrowseGameRoot)
+                        v.button_styled("browse_watch", "BROWSE DOWNLOADS", hud_button_st(mut v, panel3, text, line, false), .BrowseWatchFolder)
+                    })
                     v.field("watch_folder", "Watch folder (Downloads)", s.watch_folder, field_spec(mut v), |move value| .SetWatchFolder { value })
                     if s.api_key.is_empty() {
                         v.col("key_hint", ui.Box { gap: 4.0, style: panel_st(mut v, warn_bg, warn) }, |mut v| {
@@ -251,12 +310,13 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                     if s.results.len() == 0 && s.search.len() >= 3u64 && !s.busy {
                         v.text("empty_results", "No results yet.", sub_st(mut v, muted))
                     }
-                    v.scroll("results_scroll", ui.Box { h: .Fixed { pt: 210.0 }, gap: 8.0 }, |mut v| {
+                    v.scroll("results_scroll", ui.Box { h: .Fixed { pt: 170.0 }, gap: 8.0 }, |mut v| {
                         for r in s.results {
-                            let label: str = "${r.name}  (v${r.version}) — ${r.downloads} downloads"
-                            v.col("result_${r.game_scoped_id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
-                                v.text("name", label, body_st(mut v, text))
-                                v.text("meta", "by ${r.author.name} · ${r.category.name}", sub_st(mut v, muted))
+                                let label: str = "${r.name}  (v${r.version})"
+                                v.col("result_${r.game_scoped_id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
+                                    v.text("name", label, body_st(mut v, text))
+                                    v.text("meta", "by ${r.author.name} · ${r.category.name}", sub_st(mut v, muted))
+                                    v.text("downloads", "${r.downloads} downloads", num_st(mut v, muted))
                                 v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                                     v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
                                     v.button_styled("select_${r.game_scoped_id}", "DETAILS", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .SelectMod { id: parse_u64(r.game_scoped_id), name: r.name.clone() })
@@ -279,9 +339,10 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                         }
                         v.scroll("files_scroll", ui.Box { h: .Fixed { pt: 150.0 }, gap: 8.0 }, |mut v| {
                             for f in s.files {
-                                let label: str = "v${f.version} — ${f.file_name} (${f.file_size} bytes)"
+                                let label: str = "v${f.version} — ${f.file_name}"
                                 v.col("file_${f.id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
                                     v.text("name", label, body_st(mut v, text))
+                                    v.text("size", "${f.file_size} bytes", num_st(mut v, muted))
                                     v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                                         v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
                                         v.button_styled("versions_${f.id}", "VERSIONS", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .SelectFile { id: f.id, name: f.file_name.clone() })
@@ -297,9 +358,10 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                         v.text("hint", "Pick one to install", sub_st(mut v, muted))
                         v.scroll("versions_scroll", ui.Box { h: .Fixed { pt: 150.0 }, gap: 8.0 }, |mut v| {
                             for ver in s.versions {
-                                let label: str = "v${ver.version} — ${ver.file_name} (${ver.file_size} bytes)"
+                                let label: str = "v${ver.version} — ${ver.file_name}"
                                 v.col("version_${ver.id}", ui.Box { gap: 4.0, style: enter_st(mut v, panel2, line_hi) }, |mut v| {
                                     v.text("name", label, body_st(mut v, text))
+                                    v.text("size", "${ver.file_size} bytes", num_st(mut v, muted))
                                     v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                                         v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Hug)
                                         v.button_styled("install_${ver.id}", "INSTALL", hud_button_st(mut v, olive_bg, olive, olive_dim, true), .InstallVersion { version: ver.clone(), mod_id: s.selected_mod_id, mod_name: s.selected_mod_name.clone() })
@@ -347,6 +409,7 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 }
             })
         })
+    })
     })
 }
 
@@ -527,6 +590,23 @@ priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Clien
             let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
             s.status = "Launching Defilade..."
         },
+        .BrowseGameRoot => {
+            if s.game_root.is_empty() {
+                s.status = "Set a game folder first, then browse it."
+                return
+            }
+            open_folder(s.game_root.clone())
+            s.status = "Opened the game folder in Explorer. Edit the path above if needed."
+        },
+        .BrowseWatchFolder => {
+            let dir = watch_folder(Config { api_key: "", game_root: "", watch_folder: s.watch_folder.clone() })
+            if dir.is_empty() {
+                s.status = "No watch folder: set one above (usually your Downloads folder)."
+                return
+            }
+            open_folder(dir)
+            s.status = "Opened the watch folder in Explorer. Edit the path above if needed."
+        },
         .OpenModPage { mod_id } => {
             open_url("https://www.nexusmods.com/games/${GAME_DOMAIN}/mods/${mod_id}")
             s.status = "Opened Nexus page. Download the file, then use Import."
@@ -586,6 +666,13 @@ priv fn on(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { http.Clien
         .RefreshInstalled => refresh_installed(mut s),
         _ => {},
     }
+}
+
+/// Open a folder in Explorer (background: no window is focused).
+priv fn open_folder(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("explorer")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
 }
 
 /// Open a URL in the default browser (background: no window is focused).
