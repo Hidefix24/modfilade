@@ -12,9 +12,9 @@ if grep -aqi "$USERNAME" "$exe"; then
     echo "STOP: the program contains your Windows user name." >&2
     exit 1
 fi
-cp "$exe" "dist/Defilade Mod Manager.exe"
+cp "$exe" "dist/Modfilade.exe"
 # The font licence must travel with the program.
 cp crates/dm-app/assets/fonts/OFL.txt "dist/Barlow font licence.txt"
 cd dist
-"$SYSTEMROOT/System32/tar.exe" -a -cf "Defilade Mod Manager.zip" "Defilade Mod Manager.exe" "Barlow font licence.txt"
-echo "Ready to share: dist/Defilade Mod Manager.zip"
+"$SYSTEMROOT/System32/tar.exe" -a -cf "Modfilade.zip" "Modfilade.exe" "Barlow font licence.txt"
+echo "Ready to share: dist/Modfilade.zip"

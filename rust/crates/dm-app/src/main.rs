@@ -25,7 +25,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([960.0, 640.0])
-            .with_title("Defilade Mod Manager"),
+            .with_title("Modfilade"),
         ..Default::default()
     };
     // DirectX 12 is native to Windows; measured at 0% CPU when idle. GL is the fallback.
@@ -33,7 +33,7 @@ fn main() -> eframe::Result {
         setup.instance_descriptor.backends = Backends::DX12 | Backends::GL;
     }
     eframe::run_native(
-        "Defilade Mod Manager",
+        "Modfilade",
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);

@@ -1,6 +1,6 @@
-# Defilade Mod Manager
+# Modfilade
 
-Browse, install and remove [Defilade](https://www.nexusmods.com/defilade) mods from one window.
+A mod manager for Defilade. Browse, install and remove [Defilade](https://www.nexusmods.com/defilade) mods from one window.
 
 ![The mod catalogue](docs/images/catalogue.png)
 
@@ -14,9 +14,9 @@ Browse, install and remove [Defilade](https://www.nexusmods.com/defilade) mods f
 
 ## Install
 
-1. Download `Defilade.Mod.Manager.zip` from the [latest release](../../releases/latest).
+1. Download `Modfilade.zip` from the [latest release](../../releases/latest).
 2. Extract it to a folder of its own, for example in Documents.
-3. Run `Defilade Mod Manager.exe` and follow the setup page.
+3. Run `Modfilade.exe` and follow the setup page.
 
 You need 64-bit Windows, Defilade on Steam, and a Nexus Mods account to download mods.
 The program is not signed, so Windows may show a warning the first time.

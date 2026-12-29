@@ -1,4 +1,4 @@
-# Defilade Mod Manager
+# Modfilade
 
 A desktop mod manager for Defilade (Nexus Mods API v3) that searches, downloads and installs mods into the game folder, for other Defilade players.
 

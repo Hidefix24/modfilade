@@ -1,4 +1,4 @@
-//! Nexus Mods v3 API client for the Defilade Mod Manager.
+//! Nexus Mods v3 API client for Modfilade.
 //! The API key is never included in an error or a log line.
 
 use std::fs::File;

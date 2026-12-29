@@ -1,6 +1,6 @@
 # Text for the Nexus Mods page
 
-**Name:** Defilade Mod Manager
+**Name:** Modfilade - Defilade Mod Manager
 
 **Category:** Utilities
 
@@ -23,7 +23,7 @@
 [size=4]How to install[/size]
 [list=1]
 [*]Download the zip and extract it to a folder of its own, not into the game folder.
-[*]Run Defilade Mod Manager.exe.
+[*]Run Modfilade.exe.
 [*]Follow the setup page, then pick a mod.
 [/list]
 

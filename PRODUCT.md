@@ -46,7 +46,7 @@ Explicitly out of scope for v1 (undecided, not denied): update checking, enable/
 
 ## Brand Commitments
 
-- Working name: "Defilade Mod Manager".
+- Name: "Modfilade", chosen by the user. Shown on Nexus as "Modfilade - Defilade Mod Manager".
 - The look follows the game itself, at the user's request: the snowy battlefield key art with the vehicle lettering as an animated banner, then the game's HUD (warm black plates, sand gold for what is active, clipped top-right corners, white tab underline, diamond markers). Colours live in `theme.rs`; type is Barlow (OFL, bundled).
 - The key art and logo are read from the player's own Steam cache; no game art ships with the tool.
 - Rejected: the generic dark "radar and grid" look of the earlier versions.

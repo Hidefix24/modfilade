@@ -1,4 +1,4 @@
-//! Local storage for the Defilade Mod Manager: the player's config and the
+//! Local storage for Modfilade: the player's config and the
 //! install registry, kept in a `data/` folder next to the executable
 //! (ADR 0003). The game folder is never used for manager files.
 
