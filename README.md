@@ -9,6 +9,9 @@ A mod manager for Defilade. Browse, install and remove [Defilade](https://www.ne
 - Lists every Defilade mod on Nexus Mods. Sort by downloads, likes, size or last update.
 - Installs mods in the right folder, including DefiladeSE, which most mods need.
 - Picks up the file you download in your browser and installs it by itself.
+- Turns mods on and off, and shows which ones have an update.
+- Saves mod lists, and shares them as text.
+- Copies your saves before each game started from the app.
 - Removes mods, and restores the original game file when you remove DefiladeSE.
 - Finds the game in your Steam libraries on first launch.
 
@@ -32,7 +35,8 @@ Never share that folder.
 ## Known limits
 
 - Early version. Installing DefiladeSE on a PC that never had it still needs wider testing.
-- It does not check for mod updates.
+- Updates are only detected for mods installed with Modfilade.
+- It does not check whether a mod is safe.
 - It installs `.zip` and `.pck` files only.
 
 ## Build

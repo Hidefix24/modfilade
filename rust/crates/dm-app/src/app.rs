@@ -1,5 +1,6 @@
 //! State and actions. Drawing lives in `views.rs`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -7,10 +8,13 @@ use std::time::{Duration, Instant};
 
 use dm_core::catalog::{self, CatalogFile, CatalogMod};
 use dm_core::install::{self, DEFILADE_SE_FOLDER};
-use dm_core::launch::{launch_game, open_url};
+use dm_core::launch::{is_running, launch_game, open_url};
+use dm_core::lists::{self, ListMod, ModList};
 use dm_core::nexus::{self, describe_nexus, NexusError};
 use dm_core::paths;
+use dm_core::saves;
 use dm_core::store::{self, Config, Registry, RegistryEntry};
+use dm_core::toggle;
 use dm_core::watch::{self, WatchFile};
 use eframe::egui;
 
@@ -26,6 +30,7 @@ const WATCH_LIMIT: u32 = 900;
 pub enum Tab {
     Catalogue,
     Installed,
+    Lists,
     Settings,
 }
 
@@ -53,12 +58,16 @@ pub struct Target {
     pub file_id: u64,
     pub version: String,
     pub path: Option<PathBuf>,
+    /// Folder of the older copy this one takes the place of.
+    pub replaces: Option<String>,
 }
 
 #[derive(Clone)]
 pub enum Confirm {
     Uninstall { folder: String, name: String },
     Overwrite(Target),
+    Restore(u64),
+    DeleteList(usize),
 }
 
 pub struct Installed {
@@ -66,6 +75,9 @@ pub struct Installed {
     pub name: String,
     pub version: String,
     pub mod_id: u64,
+    /// Ids known to DefiladeSE; empty when it has nothing to switch.
+    pub ids: Vec<String>,
+    pub on: bool,
 }
 
 pub enum Load<T> {
@@ -80,6 +92,10 @@ enum Event {
     /// Nexus wants this account to download from the website.
     UseBrowser(Target),
     Done(Result<String, String>),
+    /// Newer files, by installed folder.
+    Updates(HashMap<String, CatalogFile>),
+    /// The game started; the text is set when saves could not be copied.
+    Launched(Result<Option<String>, String>),
 }
 
 struct Watch {
@@ -102,6 +118,14 @@ pub struct App {
     /// Indexes into the catalogue after search, category and sort.
     pub shown: Vec<usize>,
     pub installed: Vec<Installed>,
+    pub updates: HashMap<String, CatalogFile>,
+    pub lists: Vec<ModList>,
+    pub list_name: String,
+    pub backups: Vec<u64>,
+    /// Where the game keeps saves and settings.
+    game_data: PathBuf,
+    /// Where Modfilade keeps lists and save backups.
+    data: PathBuf,
     /// Mod whose sheet is open, and the last one opened (for the closing slide).
     pub open: Option<u64>,
     pub sheet: u64,
@@ -124,6 +148,13 @@ pub struct App {
 impl App {
     pub fn new(config: Config, ctx: &egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
+        // Tests must never touch the player's own saves and settings.
+        let (game_data, data) = if cfg!(test) {
+            let base = std::env::temp_dir().join(format!("dm-app-data-{}", std::process::id()));
+            (base.join("game"), base.join("own"))
+        } else {
+            (toggle::game_data_dir(), PathBuf::from(store::data_dir()))
+        };
         let mut app = Self {
             config,
             images: Images::new(ctx),
@@ -134,6 +165,12 @@ impl App {
             catalog: Load::Waiting,
             shown: Vec::new(),
             installed: Vec::new(),
+            updates: HashMap::new(),
+            lists: lists::load(&data.join("lists.json")),
+            list_name: String::new(),
+            backups: Vec::new(),
+            game_data,
+            data,
             open: None,
             sheet: 0,
             files: Load::Waiting,
@@ -170,6 +207,162 @@ impl App {
     pub fn load_catalog(&mut self) {
         self.catalog = Load::Waiting;
         self.spawn(|| Event::Catalog(catalog::load()));
+        self.check_updates();
+    }
+
+    fn check_updates(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let entries: Vec<RegistryEntry> = store::load_registry()
+            .entries
+            .into_iter()
+            .filter(|e| e.mod_id != 0 && self.installed.iter().any(|i| i.folder == e.folder))
+            .collect();
+        self.spawn(move || {
+            let newer = entries.into_iter().filter_map(|e| {
+                let file = catalog::update(e.mod_id, e.file_id, &e.version).ok()??;
+                Some((e.folder, file))
+            });
+            Event::Updates(newer.collect())
+        });
+    }
+
+    pub fn install_update(&mut self, folder: &str) {
+        let Some(item) = self.installed.iter().find(|i| i.folder == folder) else {
+            return;
+        };
+        let Some(file) = self.updates.get(folder) else {
+            return;
+        };
+        self.request_install(Target {
+            mod_id: item.mod_id,
+            mod_name: item.name.clone(),
+            file_id: file.file_id,
+            version: file.version.clone().unwrap_or_default(),
+            path: None,
+            replaces: Some(folder.to_string()),
+        });
+    }
+
+    fn game_is_running(&self) -> bool {
+        is_running(&Path::new(&self.config.game_root).join("Defilade.exe"))
+    }
+
+    /// Turn mods on and off. False, with the reason on screen, when refused.
+    pub fn switch(&mut self, on: &[String], off: &[String]) -> bool {
+        // The game writes this file too, and would undo the change.
+        let result = if self.game_is_running() {
+            Err("Close Defilade first, then try again.".to_string())
+        } else {
+            toggle::set(&toggle::config_file(&self.game_data), on, off)
+        };
+        self.refresh_installed();
+        result.map_err(|why| self.say(Tone::Bad, why)).is_ok()
+    }
+
+    pub fn is_here(&self, m: &ListMod) -> bool {
+        self.installed.iter().any(|i| in_list(i, m))
+    }
+
+    /// Save the mods that are on as a list, replacing the one with the same name.
+    pub fn save_list(&mut self) {
+        let name = self.list_name.trim().to_string();
+        let mods = self.installed.iter().filter(|i| i.on);
+        let list = ModList {
+            name: name.clone(),
+            mods: mods
+                .map(|i| ListMod {
+                    mod_id: i.mod_id,
+                    folder: i.folder.clone(),
+                    name: i.name.clone(),
+                })
+                .collect(),
+        };
+        self.lists.retain(|l| l.name != name);
+        self.lists.push(list);
+        self.list_name.clear();
+        self.store_lists(format!("{name} is saved."));
+    }
+
+    fn store_lists(&mut self, done: String) {
+        if lists::save(&self.data.join("lists.json"), &self.lists) {
+            self.say(Tone::Good, done);
+        } else {
+            self.say(Tone::Bad, "Lists could not be saved next to the program.");
+        }
+    }
+
+    pub fn paste_list(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+        self.add_shared_list(&text.unwrap_or_default());
+    }
+
+    fn add_shared_list(&mut self, text: &str) {
+        let Some(mut list) = lists::from_text(text) else {
+            return self.say(
+                Tone::Bad,
+                "No Defilade mod link found. Copy the whole message first, then paste it here.",
+            );
+        };
+        let base = list.name.clone();
+        let mut n = 2;
+        while self.lists.iter().any(|l| l.name == list.name) {
+            list.name = format!("{base} ({n})");
+            n += 1;
+        }
+        let done = format!("{} is added.", list.name);
+        self.lists.push(list);
+        self.store_lists(done);
+    }
+
+    /// Turn on the mods of a list, and every other one off.
+    pub fn use_list(&mut self, index: usize) {
+        let Some(list) = self.lists.get(index).cloned() else {
+            return;
+        };
+        let (on, off): (Vec<_>, Vec<_>) = self
+            .installed
+            .iter()
+            .filter(|i| i.folder != DEFILADE_SE_FOLDER)
+            .partition(|i| list.mods.iter().any(|m| in_list(i, m)));
+        let ids = |items: Vec<&Installed>| -> Vec<String> {
+            items.into_iter().flat_map(|i| i.ids.clone()).collect()
+        };
+        let (on, off) = (ids(on), ids(off));
+        if !self.switch(&on, &off) {
+            return;
+        }
+        match list.mods.iter().filter(|m| !self.is_here(m)).count() {
+            0 => self.say(Tone::Good, format!("{} is on.", list.name)),
+            1 => self.say(Tone::Good, format!("{} is on. 1 mod is missing.", list.name)),
+            n => self.say(Tone::Good, format!("{} is on. {n} mods are missing.", list.name)),
+        }
+    }
+
+    pub fn delete_list(&mut self, index: usize) {
+        if index < self.lists.len() {
+            let name = self.lists.remove(index).name;
+            self.store_lists(format!("{name} is deleted."));
+        }
+    }
+
+    fn saves_dir(&self) -> PathBuf {
+        self.data.join("saves")
+    }
+
+    pub fn restore_saves(&mut self, stamp: u64) {
+        if self.game_is_running() {
+            return self.say(Tone::Bad, "Close Defilade first, then try again.");
+        }
+        match saves::restore(&self.game_data, &self.saves_dir(), stamp) {
+            Ok(()) => self.say(Tone::Good, "Your saves and settings are back."),
+            Err(err) => self.say(
+                Tone::Bad,
+                format!("Not everything could be put back: {err}. Nothing is lost, see the other copies."),
+            ),
+        }
+        self.backups = saves::list(&self.saves_dir());
     }
 
     pub fn save_config(&mut self) {
@@ -203,6 +396,8 @@ impl App {
 
     pub fn refresh_installed(&mut self) {
         let registry = store::load_registry();
+        let off = toggle::disabled(&toggle::config_file(&self.game_data));
+        let mods = Path::new(&self.config.game_root).join("mods");
         self.installed = install::list_installed(&self.config.game_root)
             .into_iter()
             .map(|(folder, name)| {
@@ -212,6 +407,10 @@ impl App {
                 } else {
                     0
                 };
+                let ids = match known {
+                    0 => toggle::mod_ids(&mods.join(&folder)),
+                    _ => Vec::new(),
+                };
                 Installed {
                     name: entry
                         .map(|e| e.name.clone())
@@ -219,6 +418,8 @@ impl App {
                         .unwrap_or(name),
                     version: entry.map(|e| e.version.clone()).unwrap_or_default(),
                     mod_id: entry.map(|e| e.mod_id).filter(|id| *id != 0).unwrap_or(known),
+                    on: ids.is_empty() || !ids.iter().all(|id| off.contains(id)),
+                    ids,
                     folder,
                 }
             })
@@ -252,8 +453,10 @@ impl App {
     pub fn go(&mut self, tab: Tab) {
         self.tab = tab;
         self.reset_scroll = true;
-        if tab == Tab::Installed {
-            self.refresh_installed();
+        match tab {
+            Tab::Installed | Tab::Lists => self.refresh_installed(),
+            Tab::Settings => self.backups = saves::list(&self.saves_dir()),
+            Tab::Catalogue => {}
         }
     }
 
@@ -291,6 +494,7 @@ impl App {
             file_id: file.file_id,
             version: file.version.unwrap_or_default(),
             path: None,
+            replaces: None,
         });
     }
 
@@ -301,10 +505,20 @@ impl App {
     }
 
     pub fn launch(&mut self) {
-        match launch_game(&self.config.game_root) {
-            Ok(()) => self.say(Tone::Good, "Defilade is starting."),
-            Err(err) => self.say(Tone::Bad, err),
+        if self.game_is_running() {
+            return self.say(Tone::Idle, "Defilade is already running.");
         }
+        self.busy = true;
+        self.say(Tone::Working, "Copying your saves, then starting Defilade");
+        let (root, from, to) = (
+            self.config.game_root.clone(),
+            self.game_data.clone(),
+            self.saves_dir(),
+        );
+        self.spawn(move || {
+            let copied = saves::backup(&from, &to).err().map(|e| e.to_string());
+            Event::Launched(launch_game(&root).map(|()| copied))
+        });
     }
 
     /// Install, asking first when it would replace a mod already there.
@@ -319,6 +533,9 @@ impl App {
             return;
         }
         let folder = install::sanitize_folder(&target.mod_name);
+        if self.game_is_running() {
+            return self.say(Tone::Bad, "Close Defilade first, then try again.");
+        }
         if self.is_installed(target.mod_id) || self.installed.iter().any(|i| i.folder == folder) {
             self.confirm = Some(Confirm::Overwrite(target));
         } else {
@@ -378,6 +595,7 @@ impl App {
             file_id: 0,
             version: String::new(),
             path: Some(path),
+            replaces: None,
         });
     }
 
@@ -455,6 +673,19 @@ impl App {
                     Err(message) => self.say(Tone::Bad, message),
                 }
                 self.refresh_installed();
+                self.check_updates();
+            }
+            Event::Updates(updates) => self.updates = updates,
+            Event::Launched(result) => {
+                self.busy = false;
+                match result {
+                    Ok(None) => self.say(Tone::Good, "Defilade is starting."),
+                    Ok(Some(why)) => self.say(
+                        Tone::Bad,
+                        format!("Defilade is starting, but your saves were not copied: {why}"),
+                    ),
+                    Err(why) => self.say(Tone::Bad, why),
+                }
             }
         }
     }
@@ -585,6 +816,13 @@ fn download_name(link: &str) -> &'static str {
     }
 }
 
+fn in_list(item: &Installed, m: &ListMod) -> bool {
+    match m.mod_id {
+        0 => item.folder == m.folder,
+        id => item.mod_id == id,
+    }
+}
+
 fn install_and_record(game_root: &str, path: &Path, target: &Target) -> Result<String, String> {
     let kind = install::install_file(game_root, path, &target.mod_name)
         .map_err(|err| install::describe_install(&err))?;
@@ -598,11 +836,19 @@ fn install_and_record(game_root: &str, path: &Path, target: &Target) -> Result<S
         kind: kind.to_string(),
         folder: folder.clone(),
         version: target.version.clone(),
+        file_id: target.file_id,
     };
     // Keyed by folder: files installed from disk all share mod id 0.
     let mut registry = store::load_registry();
     registry.entries.retain(|e| e.folder != folder);
     registry.entries.push(entry);
+    // Some authors rename the folder in each version: two copies would clash.
+    let old = target.replaces.as_ref().filter(|old| **old != folder);
+    if let Some(old) = old.filter(|old| *old != DEFILADE_SE_FOLDER) {
+        if install::uninstall_standard(game_root, old) {
+            registry.entries.retain(|e| e.folder != *old);
+        }
+    }
     let _ = store::save_registry(&registry);
     Ok(format!("{} is installed.", target.mod_name))
 }
@@ -634,6 +880,7 @@ mod tests {
             file_id: 7,
             version: "1.2".into(),
             path: None,
+            replaces: None,
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while !app.watching() {
@@ -684,6 +931,61 @@ mod tests {
         }
         let target = &app.watch.as_ref().unwrap().target;
         assert_eq!((target.mod_id, target.file_id), (DEFILADE_SE_ID, 7));
+    }
+
+    #[test]
+    fn lists_switch_mods_and_updates_replace_the_old_folder() {
+        let (game, data) = (temp("lists-game"), temp("lists-data"));
+        for folder in ["old_a", "b", "DefiladeSE"] {
+            let dir = game.join("mods").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mod.json"), format!(r#"{{"id":"id_{folder}"}}"#)).unwrap();
+        }
+        let config = Config {
+            game_root: game.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(config, &egui::Context::default());
+        app.game_data = data.join("game");
+        app.data = data.join("own");
+        app.lists.clear();
+        app.refresh_installed();
+        let on = |app: &App| -> Vec<String> {
+            let on = app.installed.iter().filter(|i| i.on);
+            on.map(|i| i.folder.clone()).collect()
+        };
+        assert!(app.switch(&[], &["id_b".into()]));
+        assert_eq!(on(&app), ["DefiladeSE", "old_a"]);
+
+        app.list_name = " Small ".into();
+        app.save_list();
+        assert_eq!((app.lists[0].name.as_str(), app.lists[0].mods.len()), ("Small", 2));
+        assert!(app.switch(&["id_b".into()], &["id_old_a".into()]));
+        app.use_list(0);
+        assert_eq!(on(&app), ["DefiladeSE", "old_a"], "{}", app.status.1);
+
+        app.add_shared_list("Small\nhttps://www.nexusmods.com/defilade/mods/987654");
+        assert_eq!(app.lists[1].name, "Small (2)");
+        assert!(!app.is_here(&app.lists[1].mods[0]));
+        app.add_shared_list("no link");
+        assert_eq!(app.lists.len(), 2);
+        assert_eq!(lists::load(&app.data.join("lists.json")), app.lists);
+
+        let file = data.join("new.pck");
+        std::fs::write(&file, b"x").unwrap();
+        let target = Target {
+            mod_id: 0,
+            mod_name: "new_a".into(),
+            file_id: 0,
+            version: "2".into(),
+            path: None,
+            replaces: Some("old_a".into()),
+        };
+        install_and_record(&app.config.game_root, &file, &target).unwrap();
+        assert!(game.join("mods/new_a/new.pck").is_file());
+        assert!(!game.join("mods/old_a").exists() && game.join("mods/b").exists());
+        let _ = std::fs::remove_dir_all(&game);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

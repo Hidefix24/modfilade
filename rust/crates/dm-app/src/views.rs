@@ -2,6 +2,7 @@
 
 use dm_core::catalog::{CatalogFile, CatalogMod};
 use dm_core::launch::open_folder;
+use dm_core::saves::age;
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, Id, Key, Layout, Order, Pos2, Rect, Response, ScrollArea,
     Sense, Stroke, Ui, UiBuilder, WidgetInfo, Role,
@@ -224,7 +225,7 @@ fn column_title(ui: &mut Ui, label: &str, on: bool, right: f32, y: f32) -> Respo
     response
 }
 
-fn notice(ui: &mut Ui, title: &str, body: &str) {
+pub fn notice(ui: &mut Ui, title: &str, body: &str) {
     ui.add_space(36.0);
     text(title, Face::Title, 26.0, theme::TEXT).show(ui);
     let width = ui.available_width().min(560.0);
@@ -302,6 +303,7 @@ impl App {
             for (label, count, which) in [
                 ("Catalogue", total, Tab::Catalogue),
                 ("Installed", Some(self.installed.len()), Tab::Installed),
+                ("Lists", Some(self.lists.len()), Tab::Lists),
                 ("Settings", None, Tab::Settings),
             ] {
                 if tab(ui, label, count, self.tab == which).clicked() {
@@ -471,6 +473,7 @@ impl App {
             return;
         }
         let (mut open, mut remove) = (None, None);
+        let (mut turn, mut update) = (None, None);
         for item in &self.installed {
             let size = vec2(ui.available_width(), 92.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -500,15 +503,22 @@ impl App {
             let art = Rect::from_min_size(rect.min + vec2(10.0, 10.0), vec2(128.0, 72.0));
             mod_picture(ui, &mut self.images, found, art, 10.0, false, (1.0, 1.0));
             let x = art.right() + 18.0;
-            let width = rect.right() - 150.0 - x;
-            let name = text(&item.name, Face::Title, 19.0, theme::TEXT)
+            let width = rect.right() - 350.0 - x;
+            let name = text(&item.name, Face::Title, 19.0, if item.on { theme::TEXT } else { theme::DIM })
                 .fit(width, 1)
                 .at(ui.painter(), pos2(x, rect.top() + 20.0));
             let mut detail = format!("mods/{}", item.folder);
             if !item.version.is_empty() {
                 detail = format!("Version {}, in {detail}", item.version);
             }
-            text(&detail, Face::Body, 14.0, theme::MUTED)
+            if !item.on {
+                detail = format!("Off. {detail}");
+            }
+            let newer = self.updates.get(&item.folder);
+            if let Some(file) = newer {
+                detail = format!("Update ready: {}. {detail}", file.version.as_deref().unwrap_or("new file"));
+            }
+            text(&detail, Face::Body, 14.0, if newer.is_some() { theme::GOLD } else { theme::MUTED })
                 .fit(width, 1)
                 .at(ui.painter(), pos2(x, name.bottom() + 4.0));
             focus_ring(ui.painter(), &response, rect);
@@ -516,13 +526,22 @@ impl App {
                 open = Some(item.mod_id);
             }
             let place = Rect::from_min_max(
-                pos2(rect.right() - 140.0, rect.top()),
+                pos2(rect.right() - 340.0, rect.top()),
                 rect.right_bottom() - vec2(16.0, 0.0),
             );
             child(ui, place, Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(idle, |ui| {
                     if btn("Uninstall", Kind::Danger).show(ui).clicked() {
                         remove = Some((item.folder.clone(), item.name.clone()));
+                    }
+                    if !item.ids.is_empty() {
+                        let label = if item.on { "Turn off" } else { "Turn on" };
+                        if btn(label, Kind::Plain).size(92.0, 36.0).show(ui).clicked() {
+                            turn = Some((item.ids.clone(), !item.on));
+                        }
+                    }
+                    if newer.is_some() && btn("Update", Kind::Primary).show(ui).clicked() {
+                        update = Some(item.folder.clone());
                     }
                 });
             });
@@ -532,6 +551,14 @@ impl App {
         }
         if let Some((folder, name)) = remove {
             self.confirm = Some(Confirm::Uninstall { folder, name });
+        }
+        match turn {
+            Some((ids, true)) => self.switch(&ids, &[]),
+            Some((ids, false)) => self.switch(&[], &ids),
+            None => false,
+        };
+        if let Some(folder) = update {
+            self.install_update(&folder);
         }
     }
 
@@ -640,6 +667,25 @@ impl App {
                 }
             }
         });
+
+        ui.add_space(24.0);
+        head(
+            ui,
+            "Save backups",
+            "Modfilade copies your campaign, battles and game settings each time you start Defilade from here. The last 10 different copies are kept.",
+        );
+        if self.backups.is_empty() {
+            text("No copy yet", Face::Medium, 14.0, theme::DIM).show(ui);
+        }
+        for stamp in self.backups.clone() {
+            ui.horizontal(|ui| {
+                let b = btn("Put back", Kind::Plain).size(100.0, 34.0);
+                if b.show(ui).clicked() {
+                    self.confirm = Some(Confirm::Restore(stamp));
+                }
+                text(&age(stamp), Face::Medium, 15.0, theme::TEXT).show(ui);
+            });
+        }
 
         ui.add_space(24.0);
         if btn("Run setup again", Kind::Plain).show(ui).clicked() {
@@ -905,6 +951,18 @@ impl App {
                 "Replace",
                 Kind::Primary,
             ),
+            Confirm::Restore(stamp) => (
+                format!("Put back the copy from {}?", age(*stamp).to_lowercase()),
+                "Your campaign, battles and game settings return to that point. What you have now is copied first.",
+                "Put back",
+                Kind::Primary,
+            ),
+            Confirm::DeleteList(index) => (
+                format!("Delete {}?", self.lists.get(*index).map_or("this list", |l| &l.name)),
+                "Only the list goes away. Your mods stay installed.",
+                "Delete",
+                Kind::Danger,
+            ),
         };
         let mut answer = None;
         let frame = egui::Frame::new()
@@ -941,6 +999,8 @@ impl App {
         match confirm {
             Confirm::Uninstall { folder, name } if yes => self.uninstall(&folder, &name),
             Confirm::Overwrite(target) if yes => self.start_install(target),
+            Confirm::Restore(stamp) if yes => self.restore_saves(stamp),
+            Confirm::DeleteList(index) if yes => self.delete_list(index),
             _ => {}
         }
     }
@@ -953,6 +1013,7 @@ fn target(m: &CatalogMod, file: &CatalogFile) -> Target {
         file_id: file.file_id,
         version: file.version.clone().unwrap_or_default(),
         path: None,
+        replaces: None,
     }
 }
 
@@ -1017,6 +1078,7 @@ impl App {
                     _ if setup => self.setup(ui),
                     Tab::Catalogue => self.catalogue(ui),
                     Tab::Installed => self.installed_list(ui),
+                    Tab::Lists => self.lists_page(ui),
                     Tab::Settings => self.settings(ui),
                 }
                 ui.add_space(EDGE);
@@ -1041,6 +1103,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dm_core::lists::{ListMod, ModList};
 
     /// Drives the real window in memory. Set DM_SHOTS to a folder to get pictures.
     #[test]
@@ -1110,6 +1173,21 @@ mod tests {
             .map(|i| i.name.clone())
             .collect();
         assert_eq!(names, ["DefiladeSE", "The Undead"]);
+
+        state(&mut harness, &|a| {
+            a.go(Tab::Lists);
+            let make = |id, name: &str| ListMod {
+                mod_id: id,
+                name: name.into(),
+                folder: String::new(),
+            };
+            a.lists = vec![ModList {
+                name: "Friday war".into(),
+                mods: vec![make(3, "DefiladeSE"), make(5, "Brutal Gore"), make(203, "The Undead")],
+            }];
+        });
+        shoot(&mut harness, "lists");
+        state(&mut harness, &|a| a.go(Tab::Installed));
 
         state(&mut harness, &|a| {
             a.confirm = Some(Confirm::Uninstall {

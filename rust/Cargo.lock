@@ -843,6 +843,7 @@ dependencies = [
 name = "dm-app"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "dm-core",
  "eframe",
  "egui_kittest",

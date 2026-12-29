@@ -25,6 +25,8 @@ pub struct RegistryEntry {
     pub kind: String,
     pub folder: String,
     pub version: String,
+    /// Nexus file that was installed; 0 when unknown.
+    pub file_id: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +139,7 @@ mod tests {
             kind: "standard".to_string(),
             folder: name.to_string(),
             version: "1.0".to_string(),
+            file_id: 0,
         }
     }
 

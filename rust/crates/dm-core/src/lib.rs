@@ -1,7 +1,10 @@
 pub mod catalog;
 pub mod install;
 pub mod launch;
+pub mod lists;
 pub mod nexus;
 pub mod paths;
+pub mod saves;
 pub mod store;
+pub mod toggle;
 pub mod watch;

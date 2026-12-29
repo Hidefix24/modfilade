@@ -3,6 +3,7 @@
 mod app;
 mod hero;
 mod images;
+mod lists;
 mod setup;
 mod theme;
 mod views;

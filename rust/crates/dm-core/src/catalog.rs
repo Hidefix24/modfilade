@@ -118,6 +118,13 @@ impl CatalogFile {
             .unwrap_or(0)
     }
 
+    fn is_current(&self) -> bool {
+        !matches!(
+            self.category.as_deref(),
+            Some("ARCHIVED" | "OLD_VERSION" | "REMOVED")
+        )
+    }
+
     pub fn is_main(&self) -> bool {
         self.category.as_deref() == Some("MAIN")
     }
@@ -180,12 +187,6 @@ fn parse_mods(body: &str) -> Result<(Vec<CatalogMod>, usize), NexusError> {
 fn parse_files(body: &str) -> Result<Vec<CatalogFile>, NexusError> {
     let mut files: Vec<CatalogFile> =
         serde_json::from_value(parse_data(body)?["modFiles"].take()).map_err(decode_error)?;
-    files.retain(|f| {
-        !matches!(
-            f.category.as_deref(),
-            Some("ARCHIVED" | "OLD_VERSION" | "REMOVED")
-        )
-    });
     files.sort_by_key(|f| (f.primary == 0, !f.is_main(), std::cmp::Reverse(f.date)));
     Ok(files)
 }
@@ -242,6 +243,35 @@ pub fn load() -> Result<(Vec<CatalogMod>, bool), NexusError> {
 
 /// Current files of one mod: the primary file, other main files, then the rest, newest first.
 pub fn files(mod_id: u64) -> Result<Vec<CatalogFile>, NexusError> {
+    let mut files = all_files(mod_id)?;
+    files.retain(CatalogFile::is_current);
+    Ok(files)
+}
+
+/// The file to install instead of the one a player has, if that one is outdated.
+/// The version on the mod's page is often wrong, so only its files count.
+pub fn update(
+    mod_id: u64,
+    file_id: u64,
+    version: &str,
+) -> Result<Option<CatalogFile>, NexusError> {
+    Ok(newer(&all_files(mod_id)?, file_id, version))
+}
+
+fn newer(files: &[CatalogFile], file_id: u64, version: &str) -> Option<CatalogFile> {
+    let mine = |f: &&CatalogFile| match file_id {
+        0 => !version.is_empty() && f.version.as_deref() == Some(version),
+        id => f.file_id == id,
+    };
+    // An unknown file cannot be compared; a known one that vanished was withdrawn.
+    let unknown = file_id == 0 && !files.iter().any(|f| mine(&f));
+    if unknown || files.iter().filter(mine).any(CatalogFile::is_current) {
+        return None;
+    }
+    files.iter().find(|f| f.is_current() && f.is_main()).cloned()
+}
+
+fn all_files(mod_id: u64) -> Result<Vec<CatalogFile>, NexusError> {
     parse_files(&graphql(format!(
         "{{ modFiles(modId:{mod_id}, gameId:{GAME_ID}){{ fileId name version category sizeInBytes date primary }} }}"
     ))?)
@@ -297,10 +327,39 @@ mod tests {
             {"fileId":2,"name":"extra","category":"OPTIONAL","sizeInBytes":"9","date":8},
             {"fileId":4,"name":"demo","category":"MAIN","sizeInBytes":"9","date":9},
             {"fileId":3,"name":"main","category":"MAIN","sizeInBytes":"1024","date":7,"primary":1}]}}"#;
-        let files = parse_files(body).unwrap();
+        let mut files = parse_files(body).unwrap();
+        files.retain(CatalogFile::is_current);
         let ids: Vec<u64> = files.iter().map(|f| f.file_id).collect();
         assert_eq!(ids, [3, 4, 2]);
         assert_eq!(files[0].bytes(), 1024);
+    }
+
+    #[test]
+    fn updates_follow_the_files_not_the_page_version() {
+        let body = r#"{"data":{"modFiles":[
+            {"fileId":1,"name":"mod","version":"1","category":"OLD_VERSION","date":1},
+            {"fileId":2,"name":"mod","version":"2","category":"MAIN","date":2,"primary":1},
+            {"fileId":3,"name":"extra","version":"2b","category":"OPTIONAL","date":1}]}}"#;
+        let files = parse_files(body).unwrap();
+        let found = |id, version| newer(&files, id, version).map(|f| f.file_id);
+        assert_eq!(found(1, ""), Some(2));
+        assert_eq!(found(0, "1"), Some(2));
+        assert_eq!(found(99, "0.9"), Some(2), "withdrawn file");
+        assert_eq!(found(2, ""), None);
+        assert_eq!(found(3, ""), None, "optional file still offered");
+        assert_eq!(found(0, "2"), None);
+        assert_eq!(found(0, "?"), None, "unknown version");
+        assert_eq!(newer(&[], 1, ""), None);
+    }
+
+    /// Asks the real Nexus: `cargo test -p dm-core -- --ignored`
+    #[test]
+    #[ignore]
+    fn nexus_offers_an_update_for_an_old_file() {
+        let newest = files(5).unwrap().remove(0);
+        let old = update(5, 0, "6").unwrap().unwrap();
+        assert_eq!(old.file_id, newest.file_id);
+        assert_eq!(update(5, newest.file_id, "").unwrap(), None);
     }
 
     #[test]

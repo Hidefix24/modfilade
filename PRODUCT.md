@@ -21,7 +21,7 @@ A desktop mod manager for Defilade that talks directly to Nexus Mods, so a playe
 
 ## Positioning
 
-Defilade has no official mod manager, and the existing "Defilade Mod Management" mod (Nexus #208) works inside the game rather than managing downloads. This tool is the missing outside-the-game step: Nexus search, download and install, in one window, for a game whose modding is otherwise manual.
+Defilade has no official mod manager, and "Defilade Mod Management" (Nexus #208) is a complete desktop manager, but its page describes adding files downloaded from the website. Modfilade is the simpler one: Nexus catalogue, download and install in one window.
 
 ## Operating Context
 
@@ -42,7 +42,9 @@ Confirmed for v1:
 - First launch: one setup page checks the game folder, DefiladeSE, the downloads folder and the optional key.
 - List installed mods, launch Defilade, detect the game folder from Steam libraries or manual entry.
 
-Explicitly out of scope for v1 (undecided, not denied): update checking, enable/disable profiles, dependency resolution, collections, multi-game support, endorsements. No bypass of Nexus's download-key requirement.
+Added on 2026-12-29: on/off switches, updates, save backups, shared lists (see `docs/superpowers/specs/`).
+
+Explicitly out of scope for v1 (undecided, not denied): dependency resolution, collections, multi-game support, endorsements. No bypass of Nexus's download-key requirement.
 
 ## Brand Commitments
 
@@ -53,7 +55,7 @@ Explicitly out of scope for v1 (undecided, not denied): update checking, enable/
 
 ## Evidence on Hand
 
-- Automated tests (`cargo test --workspace`, 36 passing on 2026-12-28) cover archive safety, DLL backup, catalogue decoding, and a simulated browser download that is detected, installed and uninstalled.
+- Automated tests (`cargo test --workspace`, 42 passing on 2026-12-29) cover archive safety, DLL backup, catalogue decoding, and a simulated browser download that is detected, installed and uninstalled.
 - Live checks on 2026-12-28: 293 mods loaded with pictures; the 403 rule above.
 - Not verified yet: a real mod installed from Nexus with the Rust version, then seen working in the game.
 - `docs/superpowers/specs/` holds the original technical designs. Their visual direction is superseded by this file.
