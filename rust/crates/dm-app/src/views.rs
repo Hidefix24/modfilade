@@ -1049,6 +1049,7 @@ mod tests {
         for folder in ["DefiladeSE", "zombies"] {
             std::fs::create_dir_all(game.join("mods").join(folder)).unwrap();
         }
+        std::fs::write(game.join("Defilade.exe"), b"").unwrap();
         std::fs::write(game.join("mods/zombies/mod.json"), r#"{"name":"The Undead"}"#).unwrap();
         let config = dm_core::store::Config {
             game_root: game.to_string_lossy().into_owned(),
