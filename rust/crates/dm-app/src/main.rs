@@ -26,7 +26,11 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([960.0, 640.0])
-            .with_title("Modfilade"),
+            .with_title("Modfilade")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+                    .expect("the bundled icon is a valid PNG"),
+            ),
         ..Default::default()
     };
     // DirectX 12 is native to Windows; measured at 0% CPU when idle. GL is the fallback.
